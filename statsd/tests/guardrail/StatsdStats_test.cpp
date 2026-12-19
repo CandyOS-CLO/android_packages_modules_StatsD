@@ -14,8 +14,6 @@
 
 #include "src/guardrail/StatsdStats.h"
 
-#include <com_android_os_statsd_flags.h>
-#include <flag_macros.h>
 #include <gtest/gtest.h>
 
 #include <vector>
@@ -47,8 +45,6 @@ using std::optional;
 using std::tuple;
 using std::unordered_map;
 using std::vector;
-
-#define TEST_NS com::android::os::statsd::flags
 
 class StatsdStatsTest_GetAtomDimensionKeySizeLimit_InMap
     : public TestWithParam<tuple<int, size_t>> {};
@@ -639,7 +635,7 @@ TEST(StatsdStatsTest, TestTimestampThreshold) {
     int32_t newTimestamp = 10000;
 
     // now it should trigger removing oldest timestamp
-    stats.noteDataDropped(key, 123, 10000);
+    stats.noteDataDropped(key, 123, 0, 0, 10000);
     stats.noteBroadcastSent(key, 10000);
     stats.noteMetricsReportSent(key, 0, 10000, 21);
     stats.noteActiveStatusChanged(key, true, 10000);
@@ -650,22 +646,22 @@ TEST(StatsdStatsTest, TestTimestampThreshold) {
 
     size_t maxCount = StatsdStats::kMaxTimestampCount;
     ASSERT_EQ(maxCount, configStats->broadcast_sent_time_sec.size());
-    ASSERT_EQ(maxCount, configStats->data_drop_time_sec.size());
+    ASSERT_EQ(maxCount, configStats->data_drop_stats.size());
     ASSERT_EQ(maxCount, configStats->dump_report_stats.size());
     ASSERT_EQ(maxCount, configStats->activation_time_sec.size());
     ASSERT_EQ(maxCount, configStats->deactivation_time_sec.size());
 
     // the oldest timestamp is the second timestamp in history
     EXPECT_EQ(1, configStats->broadcast_sent_time_sec.front());
-    EXPECT_EQ(1, configStats->data_drop_bytes.front());
+    EXPECT_EQ(1, configStats->data_drop_stats.front().totalBytes);
     EXPECT_EQ(1, configStats->dump_report_stats.front().mDumpReportTimeSec);
     EXPECT_EQ(1, configStats->activation_time_sec.front());
     EXPECT_EQ(1, configStats->deactivation_time_sec.front());
 
     // the last timestamp is the newest timestamp.
     EXPECT_EQ(newTimestamp, configStats->broadcast_sent_time_sec.back());
-    EXPECT_EQ(newTimestamp, configStats->data_drop_time_sec.back());
-    EXPECT_EQ(123, configStats->data_drop_bytes.back());
+    EXPECT_EQ(newTimestamp, configStats->data_drop_stats.back().timeSec);
+    EXPECT_EQ(123, configStats->data_drop_stats.back().totalBytes);
     EXPECT_EQ(newTimestamp, configStats->dump_report_stats.back().mDumpReportTimeSec);
     EXPECT_EQ(newTimestamp, configStats->activation_time_sec.back());
     EXPECT_EQ(newTimestamp, configStats->deactivation_time_sec.back());
@@ -803,10 +799,59 @@ TEST(StatsdStatsTest, TestQueueStats) {
     StatsdStats stats;
 
     stats.noteEventQueueSize(100, 1000);
+    stats.noteEventProcessingTime(500000LL);       // 0.5ms
+    stats.noteEventProcessingTime(6000000LL);      // 6ms
+    stats.noteEventProcessingTime(7000000LL);      // 7ms
+    stats.noteEventProcessingTime(53000000LL);     // 53ms
+    stats.noteEventProcessingTime(32768000000LL);  // 32.768s
     StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ true);
 
     ASSERT_EQ(100, report.event_queue_stats().max_size_observed());
     ASSERT_EQ(1000, report.event_queue_stats().max_size_observed_elapsed_nanos());
+
+    ASSERT_EQ(11, report.event_queue_stats().event_processing_time_histogram_size());
+    EXPECT_EQ(1, report.event_queue_stats().event_processing_time_histogram(0));   // 0.5ms
+    EXPECT_EQ(2, report.event_queue_stats().event_processing_time_histogram(2));   // 6ms, 7ms
+    EXPECT_EQ(1, report.event_queue_stats().event_processing_time_histogram(4));   // 53ms
+    EXPECT_EQ(1, report.event_queue_stats().event_processing_time_histogram(10));  // 32.768s
+}
+
+TEST(StatsdStatsTest, TestAsyncTaskQueueSizeHistogram) {
+    StatsdStats stats;
+
+    stats.noteAsyncTaskQueueSize(0);
+    stats.noteAsyncTaskQueueSize(1);
+    stats.noteAsyncTaskQueueSize(4);
+    stats.noteAsyncTaskQueueSize(5);
+    stats.noteAsyncTaskQueueSize(9);
+    stats.noteAsyncTaskQueueSize(10);
+    stats.noteAsyncTaskQueueSize(49);
+    stats.noteAsyncTaskQueueSize(50);
+    stats.noteAsyncTaskQueueSize(99);
+    stats.noteAsyncTaskQueueSize(100);
+    stats.noteAsyncTaskQueueSize(199);
+    stats.noteAsyncTaskQueueSize(200);
+    stats.noteAsyncTaskQueueSize(299);
+    stats.noteAsyncTaskQueueSize(300);
+    stats.noteAsyncTaskQueueSize(399);
+    stats.noteAsyncTaskQueueSize(400);
+    stats.noteAsyncTaskQueueSize(499);
+    stats.noteAsyncTaskQueueSize(500);
+    stats.noteAsyncTaskQueueSize(1000);
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ true);
+
+    ASSERT_EQ(10, report.async_task_stats().queue_size_histogram_size());
+    EXPECT_EQ(1, report.async_task_stats().queue_size_histogram(0));  // 0
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(1));  // 1, 4
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(2));  // 5, 9
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(3));  // 10, 49
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(4));  // 50, 99
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(5));  // 100, 199
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(6));  // 200, 299
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(7));  // 300, 399
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(8));  // 400, 499
+    EXPECT_EQ(2, report.async_task_stats().queue_size_histogram(9));  // 500, 1000
 }
 
 TEST(StatsdStatsTest, TestAtomLoggedAndDroppedStats) {
@@ -933,7 +978,6 @@ TEST(StatsdStatsTest, TestHasHitDimensionGuardrail) {
     int metricId2 = 2;
     int metricId3 = 3;
 
-    stats.noteBucketCount(metricId2);
     stats.noteHardDimensionLimitReached(metricId3);
 
     // No AtomMetricStats.
@@ -1012,6 +1056,81 @@ TEST(StatsdStatsTest, TestSubscriptionPullThreadWakeup) {
 
     auto subscriptionStats = report.subscription_stats();
     EXPECT_EQ(subscriptionStats.pull_thread_wakeup_count(), 1);
+}
+
+TEST(StatsdStatsTest, TestSystemSuspendStats) {
+    StatsdStats stats;
+
+    stats.noteSystemWakeup(100 * NS_PER_SEC, 100 * NS_PER_SEC);
+    stats.noteSystemWakeup(200 * NS_PER_SEC, 200 * NS_PER_SEC);  // 100s -> bin 6 (1-2m)
+    stats.noteSystemWakeup(201 * NS_PER_SEC, 201 * NS_PER_SEC);  // 1s -> bin 1 (1-2s)
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+
+    auto suspendStats = report.system_suspend_stats();
+    EXPECT_EQ(suspendStats.count(), 3);
+    ASSERT_EQ(suspendStats.time_between_wakeups_sec_size(), 16);
+    EXPECT_EQ(suspendStats.time_between_wakeups_sec(6), 2);
+    EXPECT_EQ(suspendStats.time_between_wakeups_sec(1), 1);
+
+    // sleep_duration_micros should also be populated, but it depends on getSystemUptimeNanos()
+    // which we didn't mock here, so we just check it exists.
+    ASSERT_EQ(suspendStats.sleep_duration_micros_size(), 20);
+
+    stats.reset();
+    report = getStatsdStatsReport(stats, /* reset stats */ false);
+    suspendStats = report.system_suspend_stats();
+    EXPECT_EQ(suspendStats.count(), 0);
+}
+
+TEST(StatsdStatsTest, TestSystemSleepDurationStats) {
+    StatsdStats stats;
+
+    stats.mLastSystemSleepTimeNs = 10 * NS_PER_SEC;
+    stats.noteSystemWakeup(
+            100 * NS_PER_SEC,
+            80 * NS_PER_SEC);  // totalSleep = 20s. cycleSleep = 10s -> bin 12 (10-30s)
+    stats.noteSystemWakeup(
+            200 * NS_PER_SEC,
+            175 * NS_PER_SEC);  // totalSleep = 25s. cycleSleep = 5s -> bin 11 (5-10s)
+    stats.noteSystemWakeup(
+            200 * NS_PER_SEC,
+            202 * NS_PER_SEC);  // totalSleep = -2s. cycleSleep = -27s -> bin 0 (< -1s)
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+    auto suspendStats = report.system_suspend_stats();
+
+    ASSERT_EQ(suspendStats.sleep_duration_micros_size(), 20);
+    EXPECT_EQ(suspendStats.sleep_duration_micros(12), 1);
+    EXPECT_EQ(suspendStats.sleep_duration_micros(11), 1);
+    EXPECT_EQ(suspendStats.sleep_duration_micros(0), 1);
+}
+
+TEST(StatsdStatsTest, TestLogEventSleepDeltaStats) {
+    StatsdStats stats;
+
+    stats.mLastEventSleepDeltaNs = 10 * NS_PER_SEC;
+    stats.noteLogEventUptimeLocked(
+            100 * NS_PER_SEC,
+            80 * NS_PER_SEC);  // delta = 20s. incremental = 10s -> bin 12 (10-30s)
+    stats.noteLogEventUptimeLocked(
+            200 * NS_PER_SEC,
+            180 * NS_PER_SEC);  // delta = 20s. incremental = 0. bin 3 (0-10us)
+    stats.noteLogEventUptimeLocked(
+            300 * NS_PER_SEC,
+            275 * NS_PER_SEC);  // delta = 25s. incremental = 5s -> bin 11 (5-10s)
+    stats.noteLogEventUptimeLocked(
+            300 * NS_PER_SEC,
+            300 * NS_PER_SEC + 500 * 1000);  // delta = -500us. inc = -25.0005s -> bin 0
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+    auto suspendStats = report.system_suspend_stats();
+
+    ASSERT_EQ(suspendStats.event_sleep_delta_micros_size(), 20);
+    EXPECT_EQ(suspendStats.event_sleep_delta_micros(12), 1);
+    EXPECT_EQ(suspendStats.event_sleep_delta_micros(3), 1);
+    EXPECT_EQ(suspendStats.event_sleep_delta_micros(11), 1);
+    EXPECT_EQ(suspendStats.event_sleep_delta_micros(0), 1);
 }
 
 TEST(StatsdStatsTest, TestSubscriptionStartedMaxActiveSubscriptions) {
@@ -1270,6 +1389,19 @@ TEST(StatsdStatsTest, TestErrorStatsReport) {
                 UnorderedPointwise(EqCounterStats(), expectedCounterStats));
 }
 
+TEST(StatsdStatsTest, TestErrorStatsReportWithSuspendCallbackFailure) {
+    StatsdStats stats;
+    stats.noteIllegalState(COUNTER_TYPE_ERROR_FAILED_SUSPEND_CALLBACK_REGISTRATION);
+    auto report = getStatsdStatsReport(stats, /* reset stats */ false);
+
+    EXPECT_TRUE(report.has_error_stats());
+
+    vector<CounterStats> expectedCounterStats{
+            buildCounterStats(COUNTER_TYPE_ERROR_FAILED_SUSPEND_CALLBACK_REGISTRATION, 1)};
+    EXPECT_THAT(report.error_stats().counters(),
+                UnorderedPointwise(EqCounterStats(), expectedCounterStats));
+}
+
 TEST(StatsdStatsTest, TestErrorStatsReportReset) {
     StatsdStats stats;
     stats.noteIllegalState(COUNTER_TYPE_UNKNOWN);
@@ -1325,9 +1457,7 @@ AtomStats buildAtomStats(int32_t atomId, int32_t count, int32_t peakRate) {
     return msg;
 }
 
-TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReport,
-                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(TEST_NS,
-                                                    enable_logging_rate_stats_collection))) {
+TEST(StatsdStatsTest, TestLoggingRateReport) {
     StatsdStats stats;
 
     const int32_t platformAtom = StatsdStats::kMaxPushedAtomId - 1;
@@ -1394,9 +1524,7 @@ TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReport,
     }
 }
 
-TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReportReset,
-                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(TEST_NS,
-                                                    enable_logging_rate_stats_collection))) {
+TEST(StatsdStatsTest, TestLoggingRateReportReset) {
     StatsdStats stats;
 
     const int32_t platformAtom = StatsdStats::kMaxPushedAtomId - 1;
@@ -1416,9 +1544,7 @@ TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReportReset,
     EXPECT_TRUE(stats.mLoggingRateStats.mRateInfo.empty());
 }
 
-TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReportOnlyTopN,
-                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(TEST_NS,
-                                                    enable_logging_rate_stats_collection))) {
+TEST(StatsdStatsTest, TestLoggingRateReportOnlyTopN) {
     StatsdStats stats;
 
     const int platformAtomsToLog = 100;
@@ -1466,9 +1592,7 @@ TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRateReportOnlyTopN,
     EXPECT_THAT(report.atom_stats(), UnorderedPointwise(EqAtomStats(), expectedAtomStats));
 }
 
-TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRate,
-                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(TEST_NS,
-                                                    enable_logging_rate_stats_collection))) {
+TEST(StatsdStatsTest, TestLoggingRate) {
     const int64_t kTimeWindow = 100'000'000;  // 100ms
 
     LoggingRate loggingRate(/*maxStatsNum*/ 1000, kTimeWindow);
@@ -1506,6 +1630,63 @@ TEST_WITH_FLAGS(StatsdStatsTest, TestLoggingRate,
 
     EXPECT_EQ(100, result[0].second);
     EXPECT_EQ(100, result[1].second);
+}
+
+TEST(StatsdStatsTest, TestAsyncTaskHandled) {
+    StatsdStats stats;
+    stats.noteAsyncTaskHandled();
+    stats.noteAsyncTaskHandled();
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+    EXPECT_EQ(2, report.async_task_stats().handled_count());
+}
+
+TEST(StatsdStatsTest, TestAsyncTaskOverflow) {
+    StatsdStats stats;
+    stats.noteAsyncTaskOverflow();
+    stats.noteAsyncTaskOverflow();
+    stats.noteAsyncTaskOverflow();
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+    EXPECT_EQ(3, report.async_task_stats().overflow_count());
+}
+
+TEST(StatsdStatsTest, TestConfigAtomRejectedStats) {
+    StatsdStats stats;
+    ConfigKey key(0, 12345);
+    stats.noteConfigReceived(key, 2, 3, 4, 5, {}, {});
+
+    const int maxCount = StatsdStats::kMaxRejectedAtomCountPerConfig;
+
+    // Insert 50 distinct rejected atoms (1 to 50)
+    for (int i = 1; i <= maxCount; i++) {
+        stats.noteAtomRejected(key, i);
+    }
+    // Increment an existing atom (atom 10 -> count 2)
+    stats.noteAtomRejected(key, 10);
+
+    // Try to insert 10 MORE distinct rejected atoms (51 to 60) -> Should be ignored!
+    for (int i = maxCount + 1; i <= maxCount + 10; i++) {
+        stats.noteAtomRejected(key, i);
+    }
+
+    StatsdStatsReport report = getStatsdStatsReport(stats, /* reset stats */ false);
+    ASSERT_EQ(1, report.config_stats_size());
+    const auto& configReport = report.config_stats(0);
+    ASSERT_EQ(maxCount, configReport.rejected_atom_stats_size());
+
+    bool atom10Found = false;
+    for (const auto& rejectedAtomStats : configReport.rejected_atom_stats()) {
+        EXPECT_GE(rejectedAtomStats.atom_id(), 1);
+        EXPECT_LE(rejectedAtomStats.atom_id(), maxCount);
+        if (rejectedAtomStats.atom_id() == 10) {
+            EXPECT_EQ(2, rejectedAtomStats.rejected_times());
+            atom10Found = true;
+        } else {
+            EXPECT_EQ(1, rejectedAtomStats.rejected_times());
+        }
+    }
+    EXPECT_TRUE(atom10Found);
 }
 
 }  // namespace statsd

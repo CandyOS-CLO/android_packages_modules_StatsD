@@ -22,26 +22,11 @@ flag {
 }
 
 flag {
-  name: "trigger_uprobestats"
-  namespace: "statsd"
-  description: "Whether to call AUprobestatsClient_startUprobestats."
-  bug: "296108553"
-  is_fixed_read_only: true
-}
-
-flag {
     name: "enable_logging_rate_stats_collection"
     namespace: "statsd"
     description: "Enables atoms logging rate distribution per atom id collection"
     bug: "382574781"
     is_fixed_read_only: true
-}
-
-flag {
-  name: "keep_value_metric_max_dimension_bucket"
-  namespace: "statsd"
-  description: "Whether to keep the bucket in ValueMetric when dimension guardrail is hit."
-  bug: "408060408"
 }
 
 flag {
@@ -64,3 +49,52 @@ flag {
     description: "Use wait with timeout to check event queue"
     bug: "462461710"
 }
+
+flag {
+    name: "add_build_id_before_reboot"
+    namespace: "statsd"
+    description: "Add build id to reports written to disk"
+    metadata {
+      purpose: PURPOSE_BUGFIX
+    }
+    bug: "495913446"
+}
+
+flag {
+    name: "async_pulls"
+    namespace: "statsd"
+    description: "Whether to enable asynchronous pulls in statsd"
+    metadata {
+      purpose: PURPOSE_BUGFIX
+    }
+    bug: "503437748"
+}
+
+flag {
+    name: "test_flag"
+    namespace: "statsd"
+    description: "Test flag for verifying exp ids"
+    metadata {
+        purpose: PURPOSE_BUGFIX
+    }
+    bug: "513002498"
+}
+
+flag {
+    name: "stats_event_overwrite_timestamp"
+    namespace: "statsd"
+    description: "Enable StatsEvent.Builder.setTimestampNanos API"
+    bug: "518090378"
+    is_exported: true
+}
+
+flag {
+    name: "preserve_buckets_config_update"
+    namespace: "statsd"
+    description: "Preserve buckets for unchanged metrics during config update"
+    metadata {
+      purpose: PURPOSE_BUGFIX
+    }
+    bug: "521922333"
+}
+

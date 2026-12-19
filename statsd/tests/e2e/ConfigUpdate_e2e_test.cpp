@@ -24,6 +24,8 @@
 
 #include "src/StatsLogProcessor.h"
 #include "src/StatsService.h"
+#include "src/metrics/JourneyMetricProducer.h"
+#include "src/state/StateManager.h"
 #include "src/storage/StorageManager.h"
 #include "src/subscriber/SubscriberReporter.h"
 #include "tests/statsd_test_util.h"
@@ -73,15 +75,47 @@ protected:
     void SetUp() override {
         mLogEventFilter = std::make_shared<MockLogEventFilter>();
     }
-
-    void TearDown() override {
-        StateManager::getInstance().clear();
-    }
 };
 
-TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestEventMetric,
-                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
-                                                      partial_invalid_configs))) {
+TEST_F(ConfigUpdateE2eTest, TestStateTrackerTrimming) {
+    StatsdConfig config;
+    config.set_id(12345);
+
+    AtomMatcher screenOnMatcher = CreateScreenTurnedOnAtomMatcher();
+    *config.add_atom_matcher() = screenOnMatcher;
+
+    State screenState = CreateScreenState();
+    *config.add_state() = screenState;
+
+    CountMetric countMetric = createCountMetric("ScreenOnWithState", screenOnMatcher.id(),
+                                                /*condition=*/nullopt, {screenState.id()});
+    *config.add_count_metric() = countMetric;
+
+    ConfigKey cfgKey(123, config.id());
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+
+    auto processor = CreateStatsLogProcessor(
+            0, 0, config, cfgKey,
+            {.asyncTaskQueue = asyncTaskQueue, .globalStateManager = globalStateManager});
+
+    // Verify StateTracker is created.
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 1);
+
+    // Update config to remove the state dependency.
+    StatsdConfig newConfig;
+    newConfig.set_id(12345);
+    *newConfig.add_atom_matcher() = screenOnMatcher;
+    *newConfig.add_count_metric() =
+            createCountMetric("ScreenOnNoState", screenOnMatcher.id(), nullopt, {});
+
+    processor->OnConfigUpdated(100, cfgKey, newConfig);
+
+    // Verify StateTracker is trimmed.
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 0);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestEventMetric) {
     StatsdConfig config;
 
     AtomMatcher syncStartMatcher = CreateSyncStartAtomMatcher();
@@ -228,80 +262,52 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestEventMetric,
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
     backfillAggregatedAtoms(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
-
-    // Report from before update.
+    ASSERT_EQ(reports.reports_size(), 1);
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 3);
-    // Event remove. Captured sync events. There were 2 syncs before the update.
-    StatsLogReport eventRemoveBefore = report.metrics(0);
-    EXPECT_EQ(eventRemoveBefore.metric_id(), eventRemove.id());
-    EXPECT_TRUE(eventRemoveBefore.has_event_metrics());
-    ASSERT_EQ(eventRemoveBefore.event_metrics().data_size(), 2);
-    auto data = eventRemoveBefore.event_metrics().data(0);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 15 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().sync_state_changed().sync_name(), "sync1");
-    data = eventRemoveBefore.event_metrics().data(1);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 35 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().sync_state_changed().sync_name(), "sync2");
 
-    // Captured wakelocks & syncs while screen on or unplugged. There were 2 wakelocks and 2 syncs.
-    StatsLogReport eventPersistBefore = report.metrics(1);
-    EXPECT_EQ(eventPersistBefore.metric_id(), eventPersist.id());
-    EXPECT_TRUE(eventPersistBefore.has_event_metrics());
-    ASSERT_EQ(eventPersistBefore.event_metrics().data_size(), 3);
-    data = eventPersistBefore.event_metrics().data(0);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 25 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl2");
-    data = eventPersistBefore.event_metrics().data(1);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 35 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().sync_state_changed().sync_name(), "sync2");
-    data = eventPersistBefore.event_metrics().data(2);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 40 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl3");
-
-    // Captured wakelock events while screen on. There was 1 before the update.
-    StatsLogReport eventChangeBefore = report.metrics(2);
-    EXPECT_EQ(eventChangeBefore.metric_id(), eventChange.id());
-    EXPECT_TRUE(eventChangeBefore.has_event_metrics());
-    ASSERT_EQ(eventChangeBefore.event_metrics().data_size(), 1);
-    data = eventChangeBefore.event_metrics().data(0);
-    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 25 * NS_PER_SEC);
-    EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl2");
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 3);
-    // Captured wakelocks while unplugged. There was 1 after the update.
-    StatsLogReport eventChangeAfter = report.metrics(0);
-    EXPECT_EQ(eventChangeAfter.metric_id(), eventChange.id());
-    EXPECT_TRUE(eventChangeAfter.has_event_metrics());
-    ASSERT_EQ(eventChangeAfter.event_metrics().data_size(), 1);
-    data = eventChangeAfter.event_metrics().data(0);
+    // eventChange: WakelockWhileScreenOn (replaced, condition changed to unplugged)
+    // It was replaced, so old data is abandoned. Only contains post-update data.
+    StatsLogReport eventChangeReport = report.metrics(0);
+    EXPECT_EQ(eventChangeReport.metric_id(), eventChange.id());
+    EXPECT_TRUE(eventChangeReport.has_event_metrics());
+    ASSERT_EQ(eventChangeReport.event_metrics().data_size(), 1);
+    auto data = eventChangeReport.event_metrics().data(0);
     EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 65 * NS_PER_SEC);
     EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl4");
 
-    // Captured screen on events. There was 1 after the update.
-    StatsLogReport eventNewAfter = report.metrics(1);
-    EXPECT_EQ(eventNewAfter.metric_id(), eventNew.id());
-    EXPECT_TRUE(eventNewAfter.has_event_metrics());
-    ASSERT_EQ(eventNewAfter.event_metrics().data_size(), 1);
-    data = eventNewAfter.event_metrics().data(0);
+    // eventNew: ScreenOn (new)
+    // Only contains post-update data.
+    StatsLogReport eventNewReport = report.metrics(1);
+    EXPECT_EQ(eventNewReport.metric_id(), eventNew.id());
+    EXPECT_TRUE(eventNewReport.has_event_metrics());
+    ASSERT_EQ(eventNewReport.event_metrics().data_size(), 1);
+    data = eventNewReport.event_metrics().data(0);
     EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 80 * NS_PER_SEC);
     EXPECT_EQ(data.atom().screen_state_changed().state(), android::view::DISPLAY_STATE_ON);
 
-    // There were 2 wakelocks and 1 sync after the update while the condition was true.
-    StatsLogReport eventPersistAfter = report.metrics(2);
-    EXPECT_EQ(eventPersistAfter.metric_id(), eventPersist.id());
-    EXPECT_TRUE(eventPersistAfter.has_event_metrics());
-    ASSERT_EQ(eventPersistAfter.event_metrics().data_size(), 3);
-    data = eventPersistAfter.event_metrics().data(0);
+    // eventPersist: SyncOrWlWhileScreenOnOrUnplugged (preserved)
+    // Contains both pre-update and post-update data.
+    StatsLogReport eventPersistReport = report.metrics(2);
+    EXPECT_EQ(eventPersistReport.metric_id(), eventPersist.id());
+    EXPECT_TRUE(eventPersistReport.has_event_metrics());
+    ASSERT_EQ(eventPersistReport.event_metrics().data_size(), 6);
+    data = eventPersistReport.event_metrics().data(0);
+    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 25 * NS_PER_SEC);
+    EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl2");
+    data = eventPersistReport.event_metrics().data(1);
+    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 35 * NS_PER_SEC);
+    EXPECT_EQ(data.atom().sync_state_changed().sync_name(), "sync2");
+    data = eventPersistReport.event_metrics().data(2);
+    EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 40 * NS_PER_SEC);
+    EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl3");
+    data = eventPersistReport.event_metrics().data(3);
     EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 65 * NS_PER_SEC);
     EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl4");
-    data = eventPersistAfter.event_metrics().data(1);
+    data = eventPersistReport.event_metrics().data(4);
     EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 85 * NS_PER_SEC);
     EXPECT_EQ(data.atom().wakelock_state_changed().tag(), "wl6");
-    data = eventPersistAfter.event_metrics().data(2);
+    data = eventPersistReport.event_metrics().data(5);
     EXPECT_EQ(data.elapsed_timestamp_nanos(), bucketStartTimeNs + 90 * NS_PER_SEC);
     EXPECT_EQ(data.atom().sync_state_changed().sync_name(), "sync3");
 }
@@ -474,95 +480,59 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestCountMetric,
     backfillDimensionPath(&reports);
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
-
-    // Report from before update.
+    ASSERT_EQ(reports.reports_size(), 1);
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 3);
-    // Count syncs. There were 5 syncs before the update.
-    StatsLogReport countRemoveBefore = report.metrics(0);
-    EXPECT_EQ(countRemoveBefore.metric_id(), countRemove.id());
-    EXPECT_TRUE(countRemoveBefore.has_count_metrics());
-    ASSERT_EQ(countRemoveBefore.count_metrics().data_size(), 1);
-    auto data = countRemoveBefore.count_metrics().data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 5);
 
-    // Uid 1 had 2 syncs, uid 2 had 1 sync.
-    StatsLogReport countPersistBefore = report.metrics(1);
-    EXPECT_EQ(countPersistBefore.metric_id(), countPersist.id());
-    EXPECT_TRUE(countPersistBefore.has_count_metrics());
-    StatsLogReport::CountMetricDataWrapper countMetrics;
-    sortMetricDataByDimensionsValue(countPersistBefore.count_metrics(), &countMetrics);
-    ASSERT_EQ(countMetrics.data_size(), 2);
-    data = countMetrics.data(0);
-    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app1Uid);
-    ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 2);
-
-    data = countMetrics.data(1);
-    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
-    ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 1);
-
-    // Counts syncs while screen on. There were 4 before the update.
-    StatsLogReport countChangeBefore = report.metrics(2);
-    EXPECT_EQ(countChangeBefore.metric_id(), countChange.id());
-    EXPECT_TRUE(countChangeBefore.has_count_metrics());
-    ASSERT_EQ(countChangeBefore.count_metrics().data_size(), 1);
-    data = countChangeBefore.count_metrics().data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 4, 50 * NS_PER_SEC);
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 3);
-    // Count screen on while screen is on. There was 1 after the update.
-    StatsLogReport countChangeAfter = report.metrics(0);
-    EXPECT_EQ(countChangeAfter.metric_id(), countChange.id());
-    EXPECT_TRUE(countChangeAfter.has_count_metrics());
-    ASSERT_EQ(countChangeAfter.count_metrics().data_size(), 1);
-    data = countChangeAfter.count_metrics().data(0);
+    // countChange: CountSyncsWhileScreenOn -> Count screen ON while screen is ON (replaced)
+    // Old data abandoned. Only contains post-update data.
+    // Screen ON at 85s. Count = 1.
+    StatsLogReport countChangeReport = report.metrics(0);
+    EXPECT_EQ(countChangeReport.metric_id(), countChange.id());
+    EXPECT_TRUE(countChangeReport.has_count_metrics());
+    ASSERT_EQ(countChangeReport.count_metrics().data_size(), 1);
+    auto data = countChangeReport.count_metrics().data(0);
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateCountBucket(data.bucket_info(0), updateTimeNs, bucketStartTimeNs + bucketSizeNs, 1,
                         530 * NS_PER_SEC);
 
-    // Count wl acquires while screen on. There were 2, one in each bucket.
-    StatsLogReport countNewAfter = report.metrics(1);
-    EXPECT_EQ(countNewAfter.metric_id(), countNew.id());
-    EXPECT_TRUE(countNewAfter.has_count_metrics());
-    ASSERT_EQ(countNewAfter.count_metrics().data_size(), 1);
-    data = countNewAfter.count_metrics().data(0);
+    // countNew: CountWlWhileScreenOn (new)
+    // Only contains post-update data.
+    // wl1 at 70s (count 1 in bucket 0). wl2 at 601s (count 1 in bucket 1).
+    StatsLogReport countNewReport = report.metrics(1);
+    EXPECT_EQ(countNewReport.metric_id(), countNew.id());
+    EXPECT_TRUE(countNewReport.has_count_metrics());
+    ASSERT_EQ(countNewReport.count_metrics().data_size(), 1);
+    data = countNewReport.count_metrics().data(0);
     ASSERT_EQ(data.bucket_info_size(), 2);
     ValidateCountBucket(data.bucket_info(0), updateTimeNs, bucketStartTimeNs + bucketSizeNs, 1,
                         530 * NS_PER_SEC);
     ValidateCountBucket(data.bucket_info(1), bucketStartTimeNs + bucketSizeNs, dumpTimeNs, 1,
                         10 * NS_PER_SEC);
 
-    // Uid 1 had 1 sync, uid 2 had 2 syncs.
-    StatsLogReport countPersistAfter = report.metrics(2);
-    EXPECT_EQ(countPersistAfter.metric_id(), countPersist.id());
-    EXPECT_TRUE(countPersistAfter.has_count_metrics());
-    countMetrics.Clear();
-    sortMetricDataByDimensionsValue(countPersistAfter.count_metrics(), &countMetrics);
+    // countPersist: CountSyncs (preserved)
+    // Contains all data. Uid 1: 3 syncs. Uid 2: 3 syncs.
+    StatsLogReport countPersistReport = report.metrics(2);
+    EXPECT_EQ(countPersistReport.metric_id(), countPersist.id());
+    EXPECT_TRUE(countPersistReport.has_count_metrics());
+    StatsLogReport::CountMetricDataWrapper countMetrics;
+    sortMetricDataByDimensionsValue(countPersistReport.count_metrics(), &countMetrics);
     ASSERT_EQ(countMetrics.data_size(), 2);
     data = countMetrics.data(0);
     ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app1Uid);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_BACKGROUND);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), updateTimeNs, bucketStartTimeNs + bucketSizeNs, 1);
+    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        3);
 
     data = countMetrics.data(1);
     ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_FOREGROUND);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateCountBucket(data.bucket_info(0), updateTimeNs, bucketStartTimeNs + bucketSizeNs, 2);
+    ValidateCountBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        3);
 }
 
 TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
@@ -772,88 +742,31 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
     backfillDimensionPath(&reports);
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
-
-    // Report from before update.
+    ASSERT_EQ(reports.reports_size(), 1);
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 4);
-    // Max duration of syncs per uid while uid holding WL. Only uid2 should have data.
-    StatsLogReport durationMaxPersistBefore = report.metrics(0);
-    EXPECT_EQ(durationMaxPersistBefore.metric_id(), durationMaxPersist.id());
-    EXPECT_TRUE(durationMaxPersistBefore.has_duration_metrics());
+
+    // durationChange: Dur*WhileScreenOn -> DurWlWhileScreenOn (replaced)
+    // Old data abandoned. Only contains post-update data.
+    // Update: 60, pause: 81. Total: 21.
+    StatsLogReport durationChangeReport = report.metrics(0);
+    EXPECT_EQ(durationChangeReport.metric_id(), durationChange.id());
+    EXPECT_TRUE(durationChangeReport.has_duration_metrics());
     StatsLogReport::DurationMetricDataWrapper durationMetrics;
-    sortMetricDataByDimensionsValue(durationMaxPersistBefore.duration_metrics(), &durationMetrics);
+    sortMetricDataByDimensionsValue(durationChangeReport.duration_metrics(), &durationMetrics);
     ASSERT_EQ(durationMetrics.data_size(), 1);
     auto data = durationMetrics.data(0);
-    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 20 * NS_PER_SEC);
-
-    // Screen on time. ON: 5, OFF: 20, ON: 40. Update: 60. Result: 35
-    StatsLogReport durationRemoveBefore = report.metrics(1);
-    EXPECT_EQ(durationRemoveBefore.metric_id(), durationRemove.id());
-    EXPECT_TRUE(durationRemoveBefore.has_duration_metrics());
-    durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationRemoveBefore.duration_metrics(), &durationMetrics);
-    ASSERT_EQ(durationMetrics.data_size(), 1);
-    data = durationMetrics.data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 35 * NS_PER_SEC);
-
-    // Duration of syncs per uid while uid holding WL, slice screen. Uid1=33, uid2=20.
-    StatsLogReport durationSumPersistBefore = report.metrics(2);
-    EXPECT_EQ(durationSumPersistBefore.metric_id(), durationSumPersist.id());
-    EXPECT_TRUE(durationSumPersistBefore.has_duration_metrics());
-    durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationSumPersistBefore.duration_metrics(), &durationMetrics);
-    ASSERT_EQ(durationMetrics.data_size(), 2);
-    data = durationMetrics.data(0);
-    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app1Uid);
-    ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 33 * NS_PER_SEC);
-
-    data = durationMetrics.data(1);
-    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
-    ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 20 * NS_PER_SEC);
-
-    // Duration of syncs while screen on. Start: 10, pause: 20, start: 40 Update: 60. Total: 30.
-    StatsLogReport durationChangeBefore = report.metrics(3);
-    EXPECT_EQ(durationChangeBefore.metric_id(), durationChange.id());
-    EXPECT_TRUE(durationChangeBefore.has_duration_metrics());
-    durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationChangeBefore.duration_metrics(), &durationMetrics);
-    ASSERT_EQ(durationMetrics.data_size(), 1);
-    data = durationMetrics.data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, updateTimeNs, 30 * NS_PER_SEC,
-                           35000000000);
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 4);
-    // Duration of WL while screen on. Update: 60, pause: 81. Total: 21.
-    StatsLogReport durationChangeAfter = report.metrics(0);
-    EXPECT_EQ(durationChangeAfter.metric_id(), durationChange.id());
-    EXPECT_TRUE(durationChangeAfter.has_duration_metrics());
-    durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationChangeAfter.duration_metrics(), &durationMetrics);
-    ASSERT_EQ(durationMetrics.data_size(), 1);
-    data = durationMetrics.data(0);
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs, 21 * NS_PER_SEC,
                            21000000000);
 
-    // Duration of syncs. Always true since at least 1 uid is always syncing.
-    StatsLogReport durationNewAfter = report.metrics(1);
-    EXPECT_EQ(durationNewAfter.metric_id(), durationNew.id());
-    EXPECT_TRUE(durationNewAfter.has_duration_metrics());
+    // durationNew: DurationSync (new)
+    // Only contains post-update data.
+    StatsLogReport durationNewReport = report.metrics(1);
+    EXPECT_EQ(durationNewReport.metric_id(), durationNew.id());
+    EXPECT_TRUE(durationNewReport.has_duration_metrics());
     durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationNewAfter.duration_metrics(), &durationMetrics);
+    sortMetricDataByDimensionsValue(durationNewReport.duration_metrics(), &durationMetrics);
     ASSERT_EQ(durationMetrics.data_size(), 1);
     data = durationMetrics.data(0);
     ASSERT_EQ(data.bucket_info_size(), 2);
@@ -862,13 +775,14 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
     ValidateDurationBucket(data.bucket_info(1), bucketEndTimeNs, dumpTimeNs,
                            dumpTimeNs - bucketEndTimeNs);
 
-    // Max duration of syncs per uid while uid holding WL.
-    StatsLogReport durationMaxPersistAfter = report.metrics(2);
-    EXPECT_EQ(durationMaxPersistAfter.metric_id(), durationMaxPersist.id());
-    EXPECT_TRUE(durationMaxPersistAfter.has_duration_metrics());
+    // durationMaxPersist: Max duration of syncs per uid while uid holding WL (preserved)
+    // Contains all data.
+    StatsLogReport durationMaxPersistReport = report.metrics(2);
+    EXPECT_EQ(durationMaxPersistReport.metric_id(), durationMaxPersist.id());
+    EXPECT_TRUE(durationMaxPersistReport.has_duration_metrics());
     durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationMaxPersistAfter.duration_metrics(), &durationMetrics);
-    ASSERT_EQ(durationMetrics.data_size(), 2);
+    sortMetricDataByDimensionsValue(durationMaxPersistReport.duration_metrics(), &durationMetrics);
+    ASSERT_EQ(durationMetrics.data_size(), 3);
 
     // Uid 1. Duration = 48 in the later bucket.
     data = durationMetrics.data(0);
@@ -876,36 +790,46 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateDurationBucket(data.bucket_info(0), bucketEndTimeNs, dumpTimeNs, 48 * NS_PER_SEC);
 
-    // Uid 3. Duration = 25.
+    // Uid 2. Duration = 20.
     data = durationMetrics.data(1);
+    ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
+    ASSERT_EQ(data.bucket_info_size(), 1);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           20 * NS_PER_SEC);
+
+    // Uid 3. Duration = 25.
+    data = durationMetrics.data(2);
     ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app3Uid);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs, 25 * NS_PER_SEC);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           25 * NS_PER_SEC);
 
-    // Duration of syncs per uid while uid holding WL, slice screen.
-    StatsLogReport durationSumPersistAfter = report.metrics(3);
-    EXPECT_EQ(durationSumPersistAfter.metric_id(), durationSumPersist.id());
-    EXPECT_TRUE(durationSumPersistAfter.has_duration_metrics());
+    // durationSumPersist: Duration of syncs per uid while uid holding WL, slice screen (preserved)
+    // Contains all data.
+    StatsLogReport durationSumPersistReport = report.metrics(3);
+    EXPECT_EQ(durationSumPersistReport.metric_id(), durationSumPersist.id());
+    EXPECT_TRUE(durationSumPersistReport.has_duration_metrics());
     durationMetrics.Clear();
-    sortMetricDataByDimensionsValue(durationSumPersistAfter.duration_metrics(), &durationMetrics);
+    sortMetricDataByDimensionsValue(durationSumPersistReport.duration_metrics(), &durationMetrics);
     ASSERT_EQ(durationMetrics.data_size(), 4);
 
-    // Uid 1 in BG. Duration = 15.
+    // Uid 1 in BG. Duration = 33 + 15 = 48.
     data = durationMetrics.data(0);
     ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app1Uid);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_BACKGROUND);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs, 15 * NS_PER_SEC);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           48 * NS_PER_SEC);
 
-    // Uid 2 in FG. Duration = bucketSize - 70 in first bucket, 10 in second bucket.
+    // Uid 2 in FG. Duration = 20 + 530 = 550 in Bucket 2, 10 in Bucket 3.
     data = durationMetrics.data(1);
     ValidateAttributionUidDimension(data.dimensions_in_what(), util::SYNC_STATE_CHANGED, app2Uid);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_FOREGROUND);
     ASSERT_EQ(data.bucket_info_size(), 2);
-    ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs,
-                           bucketSizeNs - 70 * NS_PER_SEC);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           550 * NS_PER_SEC);
     ValidateDurationBucket(data.bucket_info(1), bucketEndTimeNs, dumpTimeNs, 10 * NS_PER_SEC);
 
     // Uid 3 in FG. Duration = 5.
@@ -914,7 +838,8 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_FOREGROUND);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs, 5 * NS_PER_SEC);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           5 * NS_PER_SEC);
 
     // Uid 3 in BG. Duration = 20.
     data = durationMetrics.data(3);
@@ -922,10 +847,13 @@ TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestDurationMetric,
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
                        android::app::ProcessStateEnum::PROCESS_STATE_IMPORTANT_BACKGROUND);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateDurationBucket(data.bucket_info(0), updateTimeNs, bucketEndTimeNs, 20 * NS_PER_SEC);
+    ValidateDurationBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                           20 * NS_PER_SEC);
 }
 
-TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
+TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestGaugeMetric,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                      async_pulls))) {
     StatsdConfig config;
     config.add_default_pull_packages("AID_ROOT");  // Fake puller is registered with root.
 
@@ -1030,10 +958,8 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
 
     // Send log events to StatsLogProcessor.
     for (auto& event : events) {
-        processor->mPullerManager->ForceClearPullerCache();
         processor->OnLogEvent(event.get());
     }
-    processor->mPullerManager->ForceClearPullerCache();
 
     // Do the update. Add matchers/conditions in different order to force indices to change.
     StatsdConfig newConfig;
@@ -1063,7 +989,6 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
     // Update pulls gaugePullPersist and gaugeNew.
     EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), _)).Times(1);
     processor->OnConfigUpdated(updateTimeNs, key, newConfig);
-
     // Verify puller manager is properly set.
     sp<StatsPullerManager> pullerManager = processor->mPullerManager;
     EXPECT_EQ(pullerManager->mNextPullTimeNs, bucketStartTimeNs + bucketSizeNs);
@@ -1103,13 +1028,11 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
                                           android::view::DisplayStateEnum::DISPLAY_STATE_OFF));
     // Send log events to StatsLogProcessor.
     for (auto& event : events) {
-        processor->mPullerManager->ForceClearPullerCache();
         processor->OnLogEvent(event.get());
     }
-    processor->mPullerManager->ForceClearPullerCache();
     // Pulling alarm arrive, triggering a bucket split. Only gaugeNew keeps the data since the
     // condition is false for gaugeNew.
-    processor->informPullAlarmFired(bucketStartTimeNs + bucketSizeNs);
+    processor->forcePullAlarmFired(bucketStartTimeNs + bucketSizeNs);
 
     uint64_t dumpTimeNs = bucketStartTimeNs + bucketSizeNs + 10 * NS_PER_SEC;
     ConfigMetricsReportList reports;
@@ -1120,120 +1043,24 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
     backfillAggregatedAtoms(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
+    ASSERT_EQ(reports.reports_size(), 1);
 
     int64_t roundedBucketStartNs = MillisToNano(NanoToMillis(bucketStartTimeNs));
     int64_t roundedUpdateTimeNs = MillisToNano(NanoToMillis(updateTimeNs));
     int64_t roundedBucketEndNs = MillisToNano(NanoToMillis(bucketStartTimeNs + bucketSizeNs));
     int64_t roundedDumpTimeNs = MillisToNano(NanoToMillis(dumpTimeNs));
 
-    // Report from before update.
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 4);
-    // Gauge subsystem sleep state trigger screen on. 2 pulls occurred.
-    StatsLogReport gaugeRemoveBefore = report.metrics(0);
-    EXPECT_EQ(gaugeRemoveBefore.metric_id(), gaugeRemove.id());
-    EXPECT_TRUE(gaugeRemoveBefore.has_gauge_metrics());
+
+    // 0: gaugeChange (changed, type changed to FIRST_N_SAMPLES). Only has data after update.
+    StatsLogReport gaugeChangeReport = report.metrics(0);
+    EXPECT_EQ(gaugeChangeReport.metric_id(), gaugeChange.id());
+    EXPECT_TRUE(gaugeChangeReport.has_gauge_metrics());
     StatsLogReport::GaugeMetricDataWrapper gaugeMetrics;
-    sortMetricDataByDimensionsValue(gaugeRemoveBefore.gauge_metrics(), &gaugeMetrics);
-    ASSERT_EQ(gaugeMetrics.data_size(), 2);
+    sortMetricDataByDimensionsValue(gaugeChangeReport.gauge_metrics(), &gaugeMetrics);
+    ASSERT_EQ(gaugeMetrics.data_size(), 1);
     auto data = gaugeMetrics.data(0);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC),
-                              (int64_t)(bucketStartTimeNs + 45 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 2);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 101);
-    EXPECT_EQ(data.bucket_info(0).atom(1).subsystem_sleep_state().time_millis(), 401);
-
-    data = gaugeMetrics.data(1);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC),
-                              (int64_t)(bucketStartTimeNs + 45 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 2);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 102);
-    EXPECT_EQ(data.bucket_info(0).atom(1).subsystem_sleep_state().time_millis(), 402);
-
-    // Gauge subsystem sleep state when screen is on. One pull when the screen turned on
-    StatsLogReport gaugePullPersistBefore = report.metrics(1);
-    EXPECT_EQ(gaugePullPersistBefore.metric_id(), gaugePullPersist.id());
-    EXPECT_TRUE(gaugePullPersistBefore.has_gauge_metrics());
-    gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugePullPersistBefore.gauge_metrics(), &gaugeMetrics);
-    ASSERT_EQ(gaugeMetrics.data_size(), 2);
-    data = gaugeMetrics.data(0);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 101);
-
-    data = gaugeMetrics.data(1);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 102);
-
-    // Gauge screen on events, one per bucket.
-    StatsLogReport gaugeChangeBefore = report.metrics(2);
-    EXPECT_EQ(gaugeChangeBefore.metric_id(), gaugeChange.id());
-    EXPECT_TRUE(gaugeChangeBefore.has_gauge_metrics());
-    gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugeChangeBefore.gauge_metrics(), &gaugeMetrics);
-    ASSERT_EQ(gaugeMetrics.data_size(), 1);
-    data = gaugeMetrics.data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).screen_state_changed().state(),
-              android::view::DISPLAY_STATE_ON);
-
-    // Gauge app start while app is in the background. App 1 started twice, app 2 started once.
-    StatsLogReport gaugePushPersistBefore = report.metrics(3);
-    EXPECT_EQ(gaugePushPersistBefore.metric_id(), gaugePushPersist.id());
-    EXPECT_TRUE(gaugePushPersistBefore.has_gauge_metrics());
-    gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugePushPersistBefore.gauge_metrics(), &gaugeMetrics);
-    ASSERT_EQ(gaugeMetrics.data_size(), 2);
-    data = gaugeMetrics.data(0);
-    ValidateUidDimension(data.dimensions_in_what(), util::APP_START_OCCURRED, app1Uid);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 10 * NS_PER_SEC),
-                              (int64_t)(bucketStartTimeNs + 35 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 2);
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().pkg_name(), "app1");
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 101);
-    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().pkg_name(), "app1");
-    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().activity_start_millis(), 102);
-
-    data = gaugeMetrics.data(1);
-    ValidateUidDimension(data.dimensions_in_what(), util::APP_START_OCCURRED, app2Uid);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs,
-                             {(int64_t)(bucketStartTimeNs + 40 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().pkg_name(), "app2");
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 202);
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 4);
-    // Gauge screen on events FIRST_N_SAMPLES. There were 2.
-    StatsLogReport gaugeChangeAfter = report.metrics(0);
-    EXPECT_EQ(gaugeChangeAfter.metric_id(), gaugeChange.id());
-    EXPECT_TRUE(gaugeChangeAfter.has_gauge_metrics());
-    gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugeChangeAfter.gauge_metrics(), &gaugeMetrics);
-    ASSERT_EQ(gaugeMetrics.data_size(), 1);
-    data = gaugeMetrics.data(0);
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateGaugeBucketTimes(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs,
                              {(int64_t)(bucketStartTimeNs + 80 * NS_PER_SEC),
@@ -1244,13 +1071,14 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
     EXPECT_EQ(data.bucket_info(0).atom(1).screen_state_changed().state(),
               android::view::DISPLAY_STATE_ON);
 
+    // 1: gaugeNew (new). Only has data after update.
     // Gauge subsystem sleep state, random one sample, no condition.
     // Pulled at update time and after the normal bucket end.
-    StatsLogReport gaugeNewAfter = report.metrics(1);
-    EXPECT_EQ(gaugeNewAfter.metric_id(), gaugeNew.id());
-    EXPECT_TRUE(gaugeNewAfter.has_gauge_metrics());
+    StatsLogReport gaugeNewReport = report.metrics(1);
+    EXPECT_EQ(gaugeNewReport.metric_id(), gaugeNew.id());
+    EXPECT_TRUE(gaugeNewReport.has_gauge_metrics());
     gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugeNewAfter.gauge_metrics(), &gaugeMetrics);
+    sortMetricDataByDimensionsValue(gaugeNewReport.gauge_metrics(), &gaugeMetrics);
     ASSERT_EQ(gaugeMetrics.data_size(), 2);
     data = gaugeMetrics.data(0);
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
@@ -1276,59 +1104,74 @@ TEST_F(ConfigUpdateE2eTest, TestGaugeMetric) {
     ASSERT_EQ(data.bucket_info(1).atom_size(), 1);
     EXPECT_EQ(data.bucket_info(1).atom(0).subsystem_sleep_state().time_millis(), 1602);
 
+    // 2: gaugePushPersist (preserved). Has data from before and after update.
     // Gauge app start while app is in the background. App 1 started once, app 2 started twice.
-    StatsLogReport gaugePushPersistAfter = report.metrics(2);
-    EXPECT_EQ(gaugePushPersistAfter.metric_id(), gaugePushPersist.id());
-    EXPECT_TRUE(gaugePushPersistAfter.has_gauge_metrics());
+    StatsLogReport gaugePushPersistReport = report.metrics(2);
+    EXPECT_EQ(gaugePushPersistReport.metric_id(), gaugePushPersist.id());
+    EXPECT_TRUE(gaugePushPersistReport.has_gauge_metrics());
     gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugePushPersistAfter.gauge_metrics(), &gaugeMetrics);
+    sortMetricDataByDimensionsValue(gaugePushPersistReport.gauge_metrics(), &gaugeMetrics);
     ASSERT_EQ(gaugeMetrics.data_size(), 2);
+
+    // App 1. Before: 10s, 35s. After: 95s.
     data = gaugeMetrics.data(0);
     ValidateUidDimension(data.dimensions_in_what(), util::APP_START_OCCURRED, app1Uid);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs,
-                             {(int64_t)(bucketStartTimeNs + 95 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().pkg_name(), "app1");
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 104);
+    ValidateGaugeBucketTimes(data.bucket_info(0), bucketStartTimeNs,
+                             bucketStartTimeNs + bucketSizeNs,
+                             {(int64_t)(bucketStartTimeNs + 10 * NS_PER_SEC),
+                              (int64_t)(bucketStartTimeNs + 35 * NS_PER_SEC),
+                              (int64_t)(bucketStartTimeNs + 95 * NS_PER_SEC)});
+    ASSERT_EQ(data.bucket_info(0).atom_size(), 3);
+    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 101);
+    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().activity_start_millis(), 102);
+    EXPECT_EQ(data.bucket_info(0).atom(2).app_start_occurred().activity_start_millis(), 104);
 
+    // App 2. Before: 40s. After: 70s, 100s.
     data = gaugeMetrics.data(1);
     ValidateUidDimension(data.dimensions_in_what(), util::APP_START_OCCURRED, app2Uid);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs,
-                             {(int64_t)(bucketStartTimeNs + 70 * NS_PER_SEC),
+    ValidateGaugeBucketTimes(data.bucket_info(0), bucketStartTimeNs,
+                             bucketStartTimeNs + bucketSizeNs,
+                             {(int64_t)(bucketStartTimeNs + 40 * NS_PER_SEC),
+                              (int64_t)(bucketStartTimeNs + 70 * NS_PER_SEC),
                               (int64_t)(bucketStartTimeNs + 100 * NS_PER_SEC)});
-    ASSERT_EQ(data.bucket_info(0).atom_size(), 2);
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().pkg_name(), "app2");
-    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 203);
-    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().pkg_name(), "app2");
-    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().activity_start_millis(), 204);
+    ASSERT_EQ(data.bucket_info(0).atom_size(), 3);
+    EXPECT_EQ(data.bucket_info(0).atom(0).app_start_occurred().activity_start_millis(), 202);
+    EXPECT_EQ(data.bucket_info(0).atom(1).app_start_occurred().activity_start_millis(), 203);
+    EXPECT_EQ(data.bucket_info(0).atom(2).app_start_occurred().activity_start_millis(), 204);
 
+    // 3: gaugePullPersist (preserved).
     // Gauge subsystem sleep state when screen is on. One pull at update since screen is on then.
-    StatsLogReport gaugePullPersistAfter = report.metrics(3);
-    EXPECT_EQ(gaugePullPersistAfter.metric_id(), gaugePullPersist.id());
-    EXPECT_TRUE(gaugePullPersistAfter.has_gauge_metrics());
+    StatsLogReport gaugePullPersistReport = report.metrics(3);
+    EXPECT_EQ(gaugePullPersistReport.metric_id(), gaugePullPersist.id());
+    EXPECT_TRUE(gaugePullPersistReport.has_gauge_metrics());
     gaugeMetrics.Clear();
-    sortMetricDataByDimensionsValue(gaugePullPersistAfter.gauge_metrics(), &gaugeMetrics);
+    sortMetricDataByDimensionsValue(gaugePullPersistReport.gauge_metrics(), &gaugeMetrics);
     ASSERT_EQ(gaugeMetrics.data_size(), 2);
+
     data = gaugeMetrics.data(0);
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs,
-                             {updateTimeNs});
+    ValidateGaugeBucketTimes(data.bucket_info(0), bucketStartTimeNs,
+                             bucketStartTimeNs + bucketSizeNs,
+                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC)});
     ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 901);
+    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 101);
 
     data = gaugeMetrics.data(1);
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateGaugeBucketTimes(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs,
-                             {updateTimeNs});
+    ValidateGaugeBucketTimes(data.bucket_info(0), bucketStartTimeNs,
+                             bucketStartTimeNs + bucketSizeNs,
+                             {(int64_t)(bucketStartTimeNs + 20 * NS_PER_SEC)});
     ASSERT_EQ(data.bucket_info(0).atom_size(), 1);
-    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 902);
+    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 102);
 }
 
-TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
+TEST_F_WITH_FLAGS(ConfigUpdateE2eTest, TestValueMetric,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                      async_pulls))) {
     StatsdConfig config;
     config.add_default_pull_packages("AID_ROOT");  // Fake puller is registered with root.
 
@@ -1347,8 +1190,12 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
     *config.add_atom_matcher() = subsystemSleepMatcher;
 
     Predicate screenOnPredicate = CreateScreenIsOnPredicate();
+    screenOnPredicate.mutable_simple_predicate()->set_initial_value(
+            SimplePredicate_InitialValue_FALSE);
     *config.add_predicate() = screenOnPredicate;
     Predicate unpluggedPredicate = CreateDeviceUnpluggedPredicate();
+    unpluggedPredicate.mutable_simple_predicate()->set_initial_value(
+            SimplePredicate_InitialValue_FALSE);
     *config.add_predicate() = unpluggedPredicate;
 
     State screenState = CreateScreenState();
@@ -1388,7 +1235,7 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
     EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(config), _))
             .Times(1)
             .After(initCall);
-    // Config creation triggers pull #1.
+    // Config creation triggers pull #1 for valueChange metric.
     sp<StatsLogProcessor> processor =
             CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs, config, key,
                                     {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(),
@@ -1409,10 +1256,8 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
 
     // Send log events to StatsLogProcessor.
     for (auto& event : events) {
-        processor->mPullerManager->ForceClearPullerCache();
         processor->OnLogEvent(event.get());
     }
-    processor->mPullerManager->ForceClearPullerCache();
 
     // Do the update. Add matchers/conditions in different order to force indices to change.
     StatsdConfig newConfig;
@@ -1439,10 +1284,9 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
     *newConfig.add_value_metric() = valuePullPersist;
 
     int64_t updateTimeNs = bucketStartTimeNs + 30 * NS_PER_SEC;
-    // Update pulls valuePullPersist and valueNew. Pull #3.
+    // Update pulls valueNew. Pull #3.
     EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), _)).Times(1);
     processor->OnConfigUpdated(updateTimeNs, key, newConfig);
-
     // Verify puller manager is properly set.
     sp<StatsPullerManager> pullerManager = processor->mPullerManager;
     EXPECT_EQ(pullerManager->mNextPullTimeNs, bucketStartTimeNs + bucketSizeNs);
@@ -1468,18 +1312,15 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
 
     // Send log events to StatsLogProcessor.
     for (auto& event : events) {
-        processor->mPullerManager->ForceClearPullerCache();
         processor->OnLogEvent(event.get());
     }
-    processor->mPullerManager->ForceClearPullerCache();
 
     // Pulling alarm arrive, triggering a bucket split.
     // Both valuePullPersist and valueChange use the value since both conditions are true. Pull #8.
-    processor->informPullAlarmFired(bucketStartTimeNs + bucketSizeNs);
+    processor->forcePullAlarmFired(bucketStartTimeNs + bucketSizeNs);
     processor->OnLogEvent(CreateScreenBrightnessChangedEvent(
                                   bucketStartTimeNs + bucketSizeNs + 5 * NS_PER_SEC, 50)
                                   .get());
-
     uint64_t dumpTimeNs = bucketStartTimeNs + bucketSizeNs + 10 * NS_PER_SEC;
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -1488,175 +1329,110 @@ TEST_F(ConfigUpdateE2eTest, TestValueMetric) {
     backfillDimensionPath(&reports);
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
+    ASSERT_EQ(reports.reports_size(), 1);
 
     int64_t roundedBucketStartNs = MillisToNano(NanoToMillis(bucketStartTimeNs));
     int64_t roundedUpdateTimeNs = MillisToNano(NanoToMillis(updateTimeNs));
     int64_t roundedBucketEndNs = MillisToNano(NanoToMillis(bucketStartTimeNs + bucketSizeNs));
     int64_t roundedDumpTimeNs = MillisToNano(NanoToMillis(dumpTimeNs));
 
-    // Report from before update.
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 4);
-    // Pull subsystem sleep while unplugged slice screen. Bucket skipped due to condition unknown.
-    StatsLogReport valuePullPersistBefore = report.metrics(0);
-    EXPECT_EQ(valuePullPersistBefore.metric_id(), valuePullPersist.id());
-    EXPECT_TRUE(valuePullPersistBefore.has_value_metrics());
-    ASSERT_EQ(valuePullPersistBefore.value_metrics().data_size(), 0);
-    ASSERT_EQ(valuePullPersistBefore.value_metrics().skipped_size(), 1);
-    StatsLogReport::SkippedBuckets skipBucket = valuePullPersistBefore.value_metrics().skipped(0);
-    EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), roundedBucketStartNs);
-    EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), roundedUpdateTimeNs);
-    ASSERT_EQ(skipBucket.drop_event_size(), 1);
-    EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
 
-    // Average screen brightness. Values were 5, 15, 40. Avg: 20.
-    StatsLogReport valueRemoveBefore = report.metrics(1);
-    EXPECT_EQ(valueRemoveBefore.metric_id(), valueRemove.id());
-    EXPECT_TRUE(valueRemoveBefore.has_value_metrics());
-    StatsLogReport::ValueMetricDataWrapper valueMetrics;
-    sortMetricDataByDimensionsValue(valueRemoveBefore.value_metrics(), &valueMetrics);
-    ASSERT_EQ(valueMetrics.data_size(), 1);
-    ValueMetricData data = valueMetrics.data(0);
-    EXPECT_FALSE(data.has_dimensions_in_what());
-    EXPECT_EQ(data.slice_by_state_size(), 0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    EXPECT_EQ(3, data.bucket_info(0).values(0).sample_size());
-    ValidateValueBucket(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs, {20}, 0, 0);
-
-    // Min screen brightness while screen on. Bucket skipped due to condition unknown.
-    StatsLogReport valuePushPersistBefore = report.metrics(2);
-    EXPECT_EQ(valuePushPersistBefore.metric_id(), valuePushPersist.id());
-    EXPECT_TRUE(valuePushPersistBefore.has_value_metrics());
-    ASSERT_EQ(valuePushPersistBefore.value_metrics().data_size(), 0);
-    ASSERT_EQ(valuePushPersistBefore.value_metrics().skipped_size(), 1);
-    skipBucket = valuePushPersistBefore.value_metrics().skipped(0);
-    EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), roundedBucketStartNs);
-    EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), roundedUpdateTimeNs);
-    ASSERT_EQ(skipBucket.drop_event_size(), 1);
-    EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
-
-    // Pull Subsystem sleep state. Value is Pull #3 (900) - Pull#1 (100).
-    StatsLogReport valueChangeBefore = report.metrics(3);
-    EXPECT_EQ(valueChangeBefore.metric_id(), valueChange.id());
-    EXPECT_TRUE(valueChangeBefore.has_value_metrics());
-    valueMetrics.Clear();
-    sortMetricDataByDimensionsValue(valueChangeBefore.value_metrics(), &valueMetrics);
-    ASSERT_EQ(valueMetrics.data_size(), 2);
-    data = valueMetrics.data(0);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs, {800}, 0,
-                        0);
-    data = valueMetrics.data(1);
-    ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedBucketStartNs, roundedUpdateTimeNs, {800}, 0,
-                        0);
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 4);
+    // 0: valueChange
     // Pull subsystem sleep while screen on.
     // Pull#4 (1600) - pull#3 (900) + pull#8 (6400) - pull#6 (3600)
-    StatsLogReport valueChangeAfter = report.metrics(0);
-    EXPECT_EQ(valueChangeAfter.metric_id(), valueChange.id());
-    EXPECT_TRUE(valueChangeAfter.has_value_metrics());
-    valueMetrics.Clear();
-    sortMetricDataByDimensionsValue(valueChangeAfter.value_metrics(), &valueMetrics);
-    int64_t conditionTrueNs = bucketSizeNs - 60 * NS_PER_SEC + 10 * NS_PER_SEC;
+    StatsLogReport valueChangeReport = report.metrics(0);
+    EXPECT_EQ(valueChangeReport.metric_id(), valueChange.id());
+    EXPECT_TRUE(valueChangeReport.has_value_metrics());
+    StatsLogReport::ValueMetricDataWrapper valueMetrics;
+    sortMetricDataByDimensionsValue(valueChangeReport.value_metrics(), &valueMetrics);
     ASSERT_EQ(valueMetrics.data_size(), 2);
-    data = valueMetrics.data(0);
+    int64_t conditionTrueNs = bucketSizeNs - 60 * NS_PER_SEC + 10 * NS_PER_SEC;
+    auto data = valueMetrics.data(0);
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {3500},
                         conditionTrueNs, 0);
-    ASSERT_EQ(valueMetrics.data_size(), 2);
     data = valueMetrics.data(1);
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
     ASSERT_EQ(data.bucket_info_size(), 1);
     ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {3500},
                         conditionTrueNs, 0);
 
-    ASSERT_EQ(valueChangeAfter.value_metrics().skipped_size(), 1);
-    skipBucket = valueChangeAfter.value_metrics().skipped(0);
+    ASSERT_EQ(valueChangeReport.value_metrics().skipped_size(), 1);
+    StatsLogReport::SkippedBuckets skipBucket = valueChangeReport.value_metrics().skipped(0);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), roundedBucketEndNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), roundedDumpTimeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
     EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::DUMP_REPORT_REQUESTED);
 
+    // 1: valueNew
     // Max screen brightness, no condition. Val is 40 in first bucket, 50 in second.
-    StatsLogReport valueNewAfter = report.metrics(1);
-    EXPECT_EQ(valueNewAfter.metric_id(), valueNew.id());
-    EXPECT_TRUE(valueNewAfter.has_value_metrics());
+    StatsLogReport valueNewReport = report.metrics(1);
+    EXPECT_EQ(valueNewReport.metric_id(), valueNew.id());
+    EXPECT_TRUE(valueNewReport.has_value_metrics());
     valueMetrics.Clear();
-    sortMetricDataByDimensionsValue(valueNewAfter.value_metrics(), &valueMetrics);
+    sortMetricDataByDimensionsValue(valueNewReport.value_metrics(), &valueMetrics);
     ASSERT_EQ(valueMetrics.data_size(), 1);
     data = valueMetrics.data(0);
     ASSERT_EQ(data.bucket_info_size(), 2);
     ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {40}, 0, 0);
     ValidateValueBucket(data.bucket_info(1), roundedBucketEndNs, roundedDumpTimeNs, {50}, 0, 0);
 
-    // Min screen brightness when screen on. Val is 30 in first bucket, 50 in second.
-    StatsLogReport valuePushPersistAfter = report.metrics(2);
-    EXPECT_EQ(valuePushPersistAfter.metric_id(), valuePushPersist.id());
-    EXPECT_TRUE(valuePushPersistAfter.has_value_metrics());
+    // 2: valuePushPersist
+    // Min screen brightness when screen on. Val is 15 in first bucket (since screen on at t=10s
+    // with brightness=15 at t=15s and 40 at t=25s, then reset at update/bucket start), 50 in second
+    // bucket.
+    StatsLogReport valuePushPersistReport = report.metrics(2);
+    EXPECT_EQ(valuePushPersistReport.metric_id(), valuePushPersist.id());
+    EXPECT_TRUE(valuePushPersistReport.has_value_metrics());
     valueMetrics.Clear();
-    sortMetricDataByDimensionsValue(valuePushPersistAfter.value_metrics(), &valueMetrics);
+    sortMetricDataByDimensionsValue(valuePushPersistReport.value_metrics(), &valueMetrics);
     ASSERT_EQ(valueMetrics.data_size(), 1);
     data = valueMetrics.data(0);
     ASSERT_EQ(data.bucket_info_size(), 2);
-    conditionTrueNs = bucketSizeNs - 60 * NS_PER_SEC + 10 * NS_PER_SEC;
-    ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {30},
-                        conditionTrueNs, 0);
+    ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        {15}, 570 * NS_PER_SEC, 0);
     ValidateValueBucket(data.bucket_info(1), roundedBucketEndNs, roundedDumpTimeNs, {50},
                         10 * NS_PER_SEC, 0);
+    ASSERT_EQ(valuePushPersistReport.value_metrics().skipped_size(), 0);
 
-    // TODO(b/179725160): fix assertions.
+    // 3: valuePullPersist
     // Subsystem sleep state while unplugged slice screen.
-    StatsLogReport valuePullPersistAfter = report.metrics(3);
-    EXPECT_EQ(valuePullPersistAfter.metric_id(), valuePullPersist.id());
-    EXPECT_TRUE(valuePullPersistAfter.has_value_metrics());
+    StatsLogReport valuePullPersistReport = report.metrics(3);
+    EXPECT_EQ(valuePullPersistReport.metric_id(), valuePullPersist.id());
+    EXPECT_TRUE(valuePullPersistReport.has_value_metrics());
     valueMetrics.Clear();
-    sortMetricDataByDimensionsValue(valuePullPersistAfter.value_metrics(), &valueMetrics);
+    sortMetricDataByDimensionsValue(valuePullPersistReport.value_metrics(), &valueMetrics);
     ASSERT_EQ(valueMetrics.data_size(), 4);
-    // Name 1, screen OFF. Pull#5 (2500) - pull#4 (1600).
+    // Name 1, Screen OFF Pull#5(2500) - Pull#4(1600) = 900
     data = valueMetrics.data(0);
-    conditionTrueNs = 10 * NS_PER_SEC;
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
-    ValidateStateValue(data.slice_by_state(), util::SCREEN_STATE_CHANGED,
-                       android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {900}, -1, 0);
-    // Name 1, screen ON. Pull#4 (1600) - pull#3 (900) + pull#8 (6400) - pull#7 (4900).
+    ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        {900}, 10 * NS_PER_SEC, 0);
+    // Name 1, Screen ON Pull#4(1600) - Pull#2(400) + Pull#8(6400) - Pull#7(4900) = 2700
     data = valueMetrics.data(1);
-    conditionTrueNs = 10 * NS_PER_SEC + bucketSizeNs - 65 * NS_PER_SEC;
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_1");
-    ValidateStateValue(data.slice_by_state(), util::SCREEN_STATE_CHANGED,
-                       android::view::DisplayStateEnum::DISPLAY_STATE_ON);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {2200}, -1,
-                        0);
-    // Name 2, screen OFF. Pull#5 (2500) - pull#4 (1600).
+    ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        {2700}, 555 * NS_PER_SEC, 0);
+    // Name 2, Screen OFF Pull#5(2500) - Pull#4(1600) = 900
     data = valueMetrics.data(2);
-    conditionTrueNs = 10 * NS_PER_SEC;
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
-    ValidateStateValue(data.slice_by_state(), util::SCREEN_STATE_CHANGED,
-                       android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {900}, -1, 0);
-    // Name 2, screen ON. Pull#4 (1600) - pull#3 (900) + pull#8 (6400) - pull#7 (4900).
+    ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        {900}, 10 * NS_PER_SEC, 0);
+    // Name 2, Screen ON Pull#4(1600) - Pull#2(400) + Pull#8(6400) - Pull#7(4900) = 2700
     data = valueMetrics.data(3);
-    conditionTrueNs = 10 * NS_PER_SEC + bucketSizeNs - 65 * NS_PER_SEC;
     ValidateSubsystemSleepDimension(data.dimensions_in_what(), "subsystem_name_2");
-    ValidateStateValue(data.slice_by_state(), util::SCREEN_STATE_CHANGED,
-                       android::view::DisplayStateEnum::DISPLAY_STATE_ON);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    ValidateValueBucket(data.bucket_info(0), roundedUpdateTimeNs, roundedBucketEndNs, {2200}, -1,
-                        0);
+    ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + bucketSizeNs,
+                        {2700}, 555 * NS_PER_SEC, 0);
 
-    ASSERT_EQ(valuePullPersistAfter.value_metrics().skipped_size(), 1);
-    skipBucket = valuePullPersistAfter.value_metrics().skipped(0);
+    ASSERT_EQ(valuePullPersistReport.value_metrics().skipped_size(), 1);
+    skipBucket = valuePullPersistReport.value_metrics().skipped(0);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), roundedBucketEndNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), roundedDumpTimeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
@@ -1779,101 +1555,64 @@ TEST_F(ConfigUpdateE2eTest, TestKllMetric) {
     backfillDimensionPath(&reports);
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
-    ASSERT_EQ(reports.reports_size(), 2);
-
-    // Report from before update.
+    ASSERT_EQ(reports.reports_size(), 1);
     ConfigMetricsReport report = reports.reports(0);
     ASSERT_EQ(report.metrics_size(), 3);
 
-    // kllRemove: Screen brightness while unplugged. Bucket skipped due to condition unknown.
-    StatsLogReport kllRemoveBefore = report.metrics(0);
-    EXPECT_EQ(kllRemoveBefore.metric_id(), kllRemove.id());
-    EXPECT_TRUE(kllRemoveBefore.has_kll_metrics());
-    ASSERT_EQ(kllRemoveBefore.kll_metrics().data_size(), 0);
-    ASSERT_EQ(kllRemoveBefore.kll_metrics().skipped_size(), 1);
-    StatsLogReport::SkippedBuckets skipBucket = kllRemoveBefore.kll_metrics().skipped(0);
-    EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), bucketStartTimeNs);
-    EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), updateTimeNs);
-    ASSERT_EQ(skipBucket.drop_event_size(), 1);
-    EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
-
-    // kllPersist: Screen brightness while screen on.
-    StatsLogReport kllPersistBefore = report.metrics(1);
-    EXPECT_EQ(kllPersistBefore.metric_id(), kllPersist.id());
-    EXPECT_TRUE(kllPersistBefore.has_kll_metrics());
-    EXPECT_EQ(kllPersistBefore.kll_metrics().data_size(), 0);
-    ASSERT_EQ(kllPersistBefore.kll_metrics().skipped_size(), 1);
-    skipBucket = kllPersistBefore.kll_metrics().skipped(0);
-    EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), bucketStartTimeNs);
-    EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), updateTimeNs);
-    ASSERT_EQ(skipBucket.drop_event_size(), 1);
-    EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
-
-    // kllChange: Screen brightness.
-    StatsLogReport kllChangeBefore = report.metrics(2);
-    EXPECT_EQ(kllChangeBefore.metric_id(), kllChange.id());
-    EXPECT_TRUE(kllChangeBefore.has_kll_metrics());
-    ASSERT_EQ(kllChangeBefore.kll_metrics().data_size(), 1);
-    KllMetricData data = kllChangeBefore.kll_metrics().data(0);
-    ASSERT_EQ(data.bucket_info_size(), 1);
-    TRACE_CALL(ValidateKllBucket, data.bucket_info(0), bucketStartTimeNs, updateTimeNs,
-               /*sketchSizes=*/{3}, /*conditionTrueNs=*/0);
-    EXPECT_EQ(kllChangeBefore.kll_metrics().skipped_size(), 0);
-
-    // Report from after update.
-    report = reports.reports(1);
-    ASSERT_EQ(report.metrics_size(), 3);
-
-    // kllChange: Screen brightness while on battery saver.
-    StatsLogReport kllChangeAfter = report.metrics(0);
-    EXPECT_EQ(kllChangeAfter.metric_id(), kllChange.id());
-    EXPECT_TRUE(kllChangeAfter.has_kll_metrics());
-    EXPECT_EQ(kllChangeAfter.kll_metrics().data_size(), 0);
-    ASSERT_EQ(kllChangeAfter.kll_metrics().skipped_size(), 2);
-    skipBucket = kllChangeAfter.kll_metrics().skipped(0);
+    // kllChange: Screen brightness while on battery saver (replaced)
+    // Old data abandoned. Only contains post-update data.
+    // Condition (battery saver) is unknown/false. Skipped.
+    StatsLogReport kllChangeReport = report.metrics(0);
+    EXPECT_EQ(kllChangeReport.metric_id(), kllChange.id());
+    EXPECT_TRUE(kllChangeReport.has_kll_metrics());
+    EXPECT_EQ(kllChangeReport.kll_metrics().data_size(), 0);
+    ASSERT_EQ(kllChangeReport.kll_metrics().skipped_size(), 2);
+    auto skipBucket = kllChangeReport.kll_metrics().skipped(0);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), updateTimeNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), bucketStartTimeNs + bucketSizeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
     EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
-    skipBucket = kllChangeAfter.kll_metrics().skipped(1);
+    skipBucket = kllChangeReport.kll_metrics().skipped(1);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), bucketStartTimeNs + bucketSizeNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), dumpTimeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
     EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
 
-    // kllNew: Screen brightness while screen off.
-    StatsLogReport kllNewAfter = report.metrics(1);
-    EXPECT_EQ(kllNewAfter.metric_id(), kllNew.id());
-    EXPECT_TRUE(kllNewAfter.has_kll_metrics());
-    EXPECT_EQ(kllNewAfter.kll_metrics().data_size(), 0);
-    ASSERT_EQ(kllNewAfter.kll_metrics().skipped_size(), 2);
-    skipBucket = kllNewAfter.kll_metrics().skipped(0);
+    // kllNew: Screen brightness while screen off (new)
+    // Only contains post-update data.
+    StatsLogReport kllNewReport = report.metrics(1);
+    EXPECT_EQ(kllNewReport.metric_id(), kllNew.id());
+    EXPECT_TRUE(kllNewReport.has_kll_metrics());
+    EXPECT_EQ(kllNewReport.kll_metrics().data_size(), 0);
+    ASSERT_EQ(kllNewReport.kll_metrics().skipped_size(), 2);
+    skipBucket = kllNewReport.kll_metrics().skipped(0);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), updateTimeNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), bucketStartTimeNs + bucketSizeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
     EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
-    skipBucket = kllNewAfter.kll_metrics().skipped(1);
+    skipBucket = kllNewReport.kll_metrics().skipped(1);
     EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), bucketStartTimeNs + bucketSizeNs);
     EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), dumpTimeNs);
     ASSERT_EQ(skipBucket.drop_event_size(), 1);
     EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::NO_DATA);
 
-    // kllPersist: Screen brightness while screen on.
-    StatsLogReport kllPersistAfter = report.metrics(2);
-    EXPECT_EQ(kllPersistAfter.metric_id(), kllPersist.id());
-    EXPECT_TRUE(kllPersistAfter.has_kll_metrics());
-    ASSERT_EQ(kllPersistAfter.kll_metrics().data_size(), 1);
-    data = kllPersistAfter.kll_metrics().data(0);
-    ASSERT_EQ(data.bucket_info_size(), 2);
-    int64_t conditionTrueNs =
-            bucketStartTimeNs + 40 * NS_PER_SEC - updateTimeNs + bucketSizeNs - 60 * NS_PER_SEC;
-    TRACE_CALL(ValidateKllBucket, data.bucket_info(0), updateTimeNs,
-               bucketStartTimeNs + bucketSizeNs,
-               /*sketchSizes=*/{2}, conditionTrueNs);
-    conditionTrueNs = dumpTimeNs - bucketStartTimeNs - bucketSizeNs;
-    TRACE_CALL(ValidateKllBucket, data.bucket_info(1), bucketStartTimeNs + bucketSizeNs, dumpTimeNs,
+    // kllPersist: Screen brightness while screen on (preserved)
+    // Contains all data.
+    StatsLogReport kllPersistReport = report.metrics(2);
+    EXPECT_EQ(kllPersistReport.metric_id(), kllPersist.id());
+    EXPECT_TRUE(kllPersistReport.has_kll_metrics());
+    ASSERT_EQ(kllPersistReport.kll_metrics().data_size(), 1);
+    auto data = kllPersistReport.kll_metrics().data(0);
+    ASSERT_EQ(data.bucket_info_size(), 1);
+    int64_t conditionTrueNs = dumpTimeNs - bucketStartTimeNs - bucketSizeNs;
+    TRACE_CALL(ValidateKllBucket, data.bucket_info(0), bucketStartTimeNs + bucketSizeNs, dumpTimeNs,
                /*sketchSizes=*/{1}, conditionTrueNs);
-    EXPECT_EQ(kllPersistAfter.kll_metrics().skipped_size(), 0);
+    ASSERT_EQ(kllPersistReport.kll_metrics().skipped_size(), 1);
+    skipBucket = kllPersistReport.kll_metrics().skipped(0);
+    EXPECT_EQ(skipBucket.start_bucket_elapsed_nanos(), bucketStartTimeNs);
+    EXPECT_EQ(skipBucket.end_bucket_elapsed_nanos(), bucketStartTimeNs + bucketSizeNs);
+    ASSERT_EQ(skipBucket.drop_event_size(), 1);
+    EXPECT_EQ(skipBucket.drop_event(0).drop_reason(), BucketDropReason::CONDITION_UNKNOWN);
 }
 
 TEST_F(ConfigUpdateE2eTest, TestMetricActivation) {
@@ -2054,76 +1793,64 @@ TEST_F(ConfigUpdateE2eTest, TestMetricActivation) {
     backfillDimensionPath(&reports);
     backfillStringInReport(&reports);
     backfillStartEndTimestamp(&reports);
-    ASSERT_EQ(reports.reports_size(), 3);
+    ASSERT_EQ(reports.reports_size(), 2);
 
-    // Report from before update.
+    // Report from before reboot (created at shutdown 50s).
+    // Contains data from 10s to 50s.
     ConfigMetricsReport report = reports.reports(0);
     EXPECT_EQ(report.last_report_elapsed_nanos(), bucketStartTimeNs);
-    EXPECT_EQ(report.current_report_elapsed_nanos(), updateTimeNs);
-    ASSERT_EQ(report.metrics_size(), 3);
-    // Immediate metric. Count = 3.
-    StatsLogReport metricReport = report.metrics(0);
-    EXPECT_EQ(metricReport.metric_id(), immediateMetric.id());
-    EXPECT_TRUE(metricReport.is_active());
-    EXPECT_TRUE(metricReport.has_count_metrics());
-
-    // Boot metric. Count = 0.
-    metricReport = report.metrics(1);
-    EXPECT_EQ(metricReport.metric_id(), bootMetric.id());
-    EXPECT_FALSE(metricReport.is_active());
-    EXPECT_FALSE(metricReport.has_count_metrics());
-
-    // Combination metric. Count = 2.
-    metricReport = report.metrics(2);
-    EXPECT_EQ(metricReport.metric_id(), combinationMetric.id());
-    EXPECT_TRUE(metricReport.is_active());
-    EXPECT_TRUE(metricReport.has_count_metrics());
-
-    // Report from after update, before boot.
-    report = reports.reports(1);
-    EXPECT_EQ(report.last_report_elapsed_nanos(), updateTimeNs);
     EXPECT_EQ(report.current_report_elapsed_nanos(), shutDownTimeNs);
     ASSERT_EQ(report.metrics_size(), 3);
+
     // Boot metric. Count = 0.
-    metricReport = report.metrics(0);
+    StatsLogReport metricReport = report.metrics(0);
     EXPECT_EQ(metricReport.metric_id(), bootMetric.id());
     EXPECT_FALSE(metricReport.is_active());
     EXPECT_FALSE(metricReport.has_count_metrics());
 
-    // Combination metric. Count = 0.
+    // Combination metric. Count = 0 (replaced, old data abandoned).
     metricReport = report.metrics(1);
     EXPECT_EQ(metricReport.metric_id(), combinationMetric.id());
     EXPECT_FALSE(metricReport.is_active());
     EXPECT_FALSE(metricReport.has_count_metrics());
 
-    // Immediate metric. Count = 1.
+    // Immediate metric. Count = 3 (before) + 1 (after) = 4.
     metricReport = report.metrics(2);
     EXPECT_EQ(metricReport.metric_id(), immediateMetric.id());
     EXPECT_TRUE(metricReport.is_active());
     EXPECT_TRUE(metricReport.has_count_metrics());
+    ASSERT_EQ(metricReport.count_metrics().data_size(), 1);
+    EXPECT_EQ(metricReport.count_metrics().data(0).bucket_info(0).count(), 4);
 
-    // Report from after reboot.
-    report = reports.reports(2);
+    // Report from after reboot (100s).
+    report = reports.reports(1);
     EXPECT_EQ(report.last_report_elapsed_nanos(), bootTimeNs);
     EXPECT_EQ(report.current_report_elapsed_nanos(), dumpTimeNs);
     ASSERT_EQ(report.metrics_size(), 3);
+
     // Boot metric. Count = 3.
     metricReport = report.metrics(0);
     EXPECT_EQ(metricReport.metric_id(), bootMetric.id());
     EXPECT_TRUE(metricReport.is_active());
     EXPECT_TRUE(metricReport.has_count_metrics());
+    ASSERT_EQ(metricReport.count_metrics().data_size(), 1);
+    EXPECT_EQ(metricReport.count_metrics().data(0).bucket_info(0).count(), 3);
 
-    // Combination metric. Count = 1.
+    // Combination metric. Count = 1 (at 100s).
     metricReport = report.metrics(1);
     EXPECT_EQ(metricReport.metric_id(), combinationMetric.id());
     EXPECT_TRUE(metricReport.is_active());
     EXPECT_TRUE(metricReport.has_count_metrics());
+    ASSERT_EQ(metricReport.count_metrics().data_size(), 1);
+    EXPECT_EQ(metricReport.count_metrics().data(0).bucket_info(0).count(), 1);
 
-    // Immediate metric. Count = 1.
+    // Immediate metric. Count = 1 (70s).
     metricReport = report.metrics(2);
     EXPECT_EQ(metricReport.metric_id(), immediateMetric.id());
     EXPECT_FALSE(metricReport.is_active());
     EXPECT_TRUE(metricReport.has_count_metrics());
+    ASSERT_EQ(metricReport.count_metrics().data_size(), 1);
+    EXPECT_EQ(metricReport.count_metrics().data(0).bucket_info(0).count(), 1);
     ALOGE("End ConfigUpdateE2eTest#TestMetricActivation");
 }
 
@@ -3156,6 +2883,520 @@ TEST_F(ConfigUpdateE2eTest, TestNewDurationExistingWhatSlicedState) {
     ASSERT_EQ(data.bucket_info_size(), 1);
     bucketInfo = data.bucket_info(0);
     EXPECT_EQ(bucketInfo.duration_nanos(), 18 * NS_PER_SEC);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestJourneyMetric) {
+    const int64_t configId = 12345;
+    const int uid = 123;
+    const int startAtomId = 100;
+    const int endAtomId = 101;
+
+    StatsdConfig config;
+    config.set_id(configId);
+
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", startAtomId);
+    *config.add_atom_matcher() = startMatcher;
+
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", endAtomId);
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric* journeyMetric = config.add_journey_metric();
+    journeyMetric->set_id(StringToId("JOURNEY1"));
+
+    JourneyStartEvent* startEvent = journeyMetric->mutable_start();
+    startEvent->set_matcher_id(startMatcher.id());
+
+    JourneyLinkedEvent* endEvent = journeyMetric->mutable_end();
+    endEvent->set_matcher_id(endMatcher.id());
+
+    ConfigKey key(uid, config.id());
+    uint64_t bucketStartTimeNs = 10000000000;
+    sp<StatsLogProcessor> processor = CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs,
+                                                              config, key, mLogEventFilter);
+
+    // Send Start event: startAtomId.
+    std::shared_ptr<LogEvent> startLogEvent =
+            CreateNoValuesLogEvent(startAtomId, bucketStartTimeNs + 10);
+    processor->OnLogEvent(startLogEvent.get());
+
+    // Verify active CUJ is created before config update.
+    auto it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    sp<MetricsManager> metricsManager = it->second;
+
+    ASSERT_EQ(metricsManager->mAllMetricProducers.size(), 1);
+    sp<MetricProducer> producer = metricsManager->mAllMetricProducers[0];
+    ASSERT_EQ(producer->getMetricType(), METRIC_TYPE_JOURNEY);
+
+    JourneyMetricProducer* journeyProducer = static_cast<JourneyMetricProducer*>(producer.get());
+
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.size(), 0u);
+    const int64_t activeCujStartNs = journeyProducer->mActiveCujs.begin()->second.startTimestampNs;
+    EXPECT_EQ(activeCujStartNs, bucketStartTimeNs + 10);
+
+    // Save the producer pointer to verify preservation vs recreation.
+    const JourneyMetricProducer* const originalProducerPtr = journeyProducer;
+
+    // Update config to change matcher order.
+    StatsdConfig newConfig;
+    newConfig.set_id(configId);
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_journey_metric() = *journeyMetric;
+
+    uint64_t updateTimeNs = bucketStartTimeNs + 60 * NS_PER_SEC;
+    EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), processor.get()))
+            .Times(1);
+    processor->OnConfigUpdated(updateTimeNs, key, newConfig);
+
+    // Verify the MetricsManager still exists.
+    it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    metricsManager = it->second;
+
+    ASSERT_EQ(metricsManager->mAllMetricProducers.size(), 1);
+    producer = metricsManager->mAllMetricProducers[0];
+    ASSERT_EQ(producer->getMetricType(), METRIC_TYPE_JOURNEY);
+
+    journeyProducer = static_cast<JourneyMetricProducer*>(producer.get());
+
+    // Verify that the same producer was preserved (not recreated).
+    EXPECT_EQ(journeyProducer, originalProducerPtr);
+
+    // Verify active CUJ is preserved.
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.size(), 0u);
+    EXPECT_EQ(journeyProducer->mActiveCujs.begin()->second.startTimestampNs, activeCujStartNs);
+
+    // Verify matcher indices are updated (START was 0, now 1; END was 1, now 0)
+    EXPECT_EQ(journeyProducer->mStartIndex, 1);
+    EXPECT_EQ(journeyProducer->mEndIndex, 0);
+
+    // Send End event: endAtomId.
+    std::shared_ptr<LogEvent> endLogEvent =
+            CreateNoValuesLogEvent(endAtomId, bucketStartTimeNs + 70);
+    processor->OnLogEvent(endLogEvent.get());
+
+    // Verify CUJ is completed.
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 0u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.size(), 1u);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestJourneyMetricWithEventLink) {
+    const int64_t configId = 12345;
+    const int uid = 123;
+    const int startAtomId = 100;
+    const int endAtomId = 101;
+    const int64_t joinKeyValue = 555;
+    const int64_t nonJoinKeyValue = 999;
+
+    StatsdConfig config;
+    config.set_id(configId);
+
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", startAtomId);
+    *config.add_atom_matcher() = startMatcher;
+
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", endAtomId);
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric* journeyMetric = config.add_journey_metric();
+    journeyMetric->set_id(StringToId("JOURNEY1"));
+
+    JourneyStartEvent* startEvent = journeyMetric->mutable_start();
+    startEvent->set_matcher_id(startMatcher.id());
+    *startEvent->mutable_join_key() = CreateDimensions(startAtomId, {1});
+
+    JourneyLinkedEvent* endEvent = journeyMetric->mutable_end();
+    endEvent->set_matcher_id(endMatcher.id());
+    JourneyEventLink* link = endEvent->mutable_link();
+    *link->mutable_fields_in_event() = CreateDimensions(endAtomId, {2});
+    *link->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    ConfigKey key(uid, config.id());
+    uint64_t bucketStartTimeNs = 10000000000;
+    sp<StatsLogProcessor> processor = CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs,
+                                                              config, key, mLogEventFilter);
+
+    // Send Start event: startAtomId, joinKeyValue in field 1, and arbitrary 0 in field 2
+    // (not used).
+    std::shared_ptr<LogEvent> startLogEvent = CreateTwoValueLogEvent(
+            startAtomId, bucketStartTimeNs + 10, joinKeyValue, /*arbitrary*/ 0);
+    processor->OnLogEvent(startLogEvent.get());
+
+    auto it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    JourneyMetricProducer* journeyProducer =
+            static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+    const HashableDimensionKey activeCujKey = journeyProducer->mActiveCujs.begin()->first;
+
+    // Verify initial event link mappings (index 1).
+    // Note: mJourneyEventInfoMap contains all matchers, not just linked ones.
+    // So we check if the matcher index 1 has a link.
+    auto infoIt = journeyProducer->mJourneyEventInfoMap.find(1);
+    ASSERT_NE(infoIt, journeyProducer->mJourneyEventInfoMap.end());
+    EXPECT_TRUE(infoIt->second.link.has_value());
+
+    // Update config to change matcher order (remapping start/end indices).
+    StatsdConfig newConfig;
+    newConfig.set_id(configId);
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_journey_metric() = *journeyMetric;
+
+    uint64_t updateTimeNs = bucketStartTimeNs + 60 * NS_PER_SEC;
+    EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), processor.get()))
+            .Times(1);
+    processor->OnConfigUpdated(updateTimeNs, key, newConfig);
+
+    it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    journeyProducer = static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+
+    // Verify matcher indices are updated (START was 0, now 1; END was 1, now 0)
+    EXPECT_EQ(journeyProducer->mStartIndex, 1);
+    EXPECT_EQ(journeyProducer->mEndIndex, 0);
+
+    // Verify mEventLinkMappings is successfully translated and mapped to new index 0 (End Matcher).
+    auto mappingIt = journeyProducer->mJourneyEventInfoMap.find(0);
+    ASSERT_NE(mappingIt, journeyProducer->mJourneyEventInfoMap.end());
+    EXPECT_TRUE(mappingIt->second.link.has_value());
+
+    // Send End event: endAtomId, nonJoinKeyValue in field 1, joinKeyValue in field 2.
+    // If event link is correctly translated, the producer extracts joinKeyValue (555)
+    // from field 2, matches it with the active CUJ, and completes the journey.
+    std::shared_ptr<LogEvent> endLogEvent = CreateTwoValueLogEvent(
+            endAtomId, bucketStartTimeNs + 70, nonJoinKeyValue, joinKeyValue);
+    processor->OnLogEvent(endLogEvent.get());
+
+    // Verify CUJ is completed.
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 0u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.size(), 1u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.begin()->first, activeCujKey);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestJourneyMetricPreserveRequiredAndExcluded) {
+    const int64_t configId = 12345;
+    const int uid = 123;
+    const int startAtomId = 100;
+    const int endAtomId = 101;
+    const int requiredAtomId = 102;
+    const int excludedAtomId = 103;
+    const int64_t joinKeyValue = 555;
+    const int64_t nonJoinKeyValue = 999;
+
+    StatsdConfig config;
+    config.set_id(configId);
+
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", startAtomId);
+    *config.add_atom_matcher() = startMatcher;
+
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", endAtomId);
+    *config.add_atom_matcher() = endMatcher;
+
+    AtomMatcher requiredMatcher = CreateSimpleAtomMatcher("REQUIRED", requiredAtomId);
+    *config.add_atom_matcher() = requiredMatcher;
+
+    AtomMatcher excludedMatcher = CreateSimpleAtomMatcher("EXCLUDED", excludedAtomId);
+    *config.add_atom_matcher() = excludedMatcher;
+
+    JourneyMetric* journeyMetric = config.add_journey_metric();
+    journeyMetric->set_id(StringToId("JOURNEY1"));
+
+    JourneyStartEvent* startEvent = journeyMetric->mutable_start();
+    startEvent->set_matcher_id(startMatcher.id());
+    *startEvent->mutable_join_key() = CreateDimensions(startAtomId, {1});
+
+    JourneyLinkedEvent* endEvent = journeyMetric->mutable_end();
+    endEvent->set_matcher_id(endMatcher.id());
+    JourneyEventLink* endLink = endEvent->mutable_link();
+    *endLink->mutable_fields_in_event() = CreateDimensions(endAtomId, {2});
+    *endLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    // Add required event
+    OrJourneyEventGroup* requiredGroup = journeyMetric->add_and_required_groups();
+    JourneyLinkedEvent* requiredEvent = requiredGroup->add_events();
+    requiredEvent->set_matcher_id(requiredMatcher.id());
+    JourneyEventLink* requiredLink = requiredEvent->mutable_link();
+    *requiredLink->mutable_fields_in_event() = CreateDimensions(requiredAtomId, {2});
+    *requiredLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    // Add excluded event
+    JourneyLinkedEvent* excludedEvent = journeyMetric->add_excluded_events();
+    excludedEvent->set_matcher_id(excludedMatcher.id());
+    JourneyEventLink* excludedLink = excludedEvent->mutable_link();
+    *excludedLink->mutable_fields_in_event() = CreateDimensions(excludedAtomId, {2});
+    *excludedLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    ConfigKey key(uid, config.id());
+    uint64_t bucketStartTimeNs = 10000000000;
+    sp<StatsLogProcessor> processor = CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs,
+                                                              config, key, mLogEventFilter);
+
+    // Send Start event: startAtomId, joinKeyValue in field 1.
+    std::shared_ptr<LogEvent> startLogEvent = CreateTwoValueLogEvent(
+            startAtomId, bucketStartTimeNs + 10, joinKeyValue, /*arbitrary*/ 0);
+    processor->OnLogEvent(startLogEvent.get());
+
+    auto it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    JourneyMetricProducer* journeyProducer =
+            static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+    const JourneyMetricProducer* const originalProducerPtr = journeyProducer;
+
+    // Verify initial state
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);
+    // Indices in old config: START=0, END=1, REQUIRED=2, EXCLUDED=3
+    EXPECT_EQ(journeyProducer->mStartIndex, 0);
+    EXPECT_EQ(journeyProducer->mEndIndex, 1);
+    EXPECT_THAT(journeyProducer->mRequiredGroups,
+                ::testing::ElementsAre(::testing::UnorderedElementsAre(2)));
+    EXPECT_THAT(journeyProducer->mExcludedIndices, ::testing::UnorderedElementsAre(3));
+    auto checkLink = [&](int idx) {
+        auto infoIt = journeyProducer->mJourneyEventInfoMap.find(idx);
+        return infoIt != journeyProducer->mJourneyEventInfoMap.end() &&
+               infoIt->second.link.has_value();
+    };
+    EXPECT_TRUE(checkLink(1));  // END
+    EXPECT_TRUE(checkLink(2));  // REQUIRED
+    EXPECT_TRUE(checkLink(3));  // EXCLUDED
+
+    // Update config to reverse matcher order: EXCLUDED=0, REQUIRED=1, END=2, START=3
+    StatsdConfig newConfig;
+    newConfig.set_id(configId);
+    *newConfig.add_atom_matcher() = excludedMatcher;
+    *newConfig.add_atom_matcher() = requiredMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_journey_metric() = *journeyMetric;
+
+    uint64_t updateTimeNs = bucketStartTimeNs + 60 * NS_PER_SEC;
+    EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), processor.get()))
+            .Times(1);
+    processor->OnConfigUpdated(updateTimeNs, key, newConfig);
+
+    it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    journeyProducer = static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+
+    // Verify preservation
+    EXPECT_EQ(journeyProducer, originalProducerPtr);
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);
+
+    // Verify updated indices: EXCLUDED=0, REQUIRED=1, END=2, START=3
+    EXPECT_EQ(journeyProducer->mStartIndex, 3);
+    EXPECT_EQ(journeyProducer->mEndIndex, 2);
+    EXPECT_THAT(journeyProducer->mRequiredGroups,
+                ::testing::ElementsAre(::testing::UnorderedElementsAre(1)));
+    EXPECT_THAT(journeyProducer->mExcludedIndices, ::testing::UnorderedElementsAre(0));
+    EXPECT_TRUE(checkLink(2));  // END
+    EXPECT_TRUE(checkLink(1));  // REQUIRED
+    EXPECT_TRUE(checkLink(0));  // EXCLUDED
+
+    // Send REQUIRED event with non-matching link: REQUIRED (index 1), field 2 = nonJoinKeyValue
+    std::shared_ptr<LogEvent> reqLogEvent1 = CreateTwoValueLogEvent(
+            requiredAtomId, bucketStartTimeNs + 70, /*arbitrary*/ 0, nonJoinKeyValue);
+    processor->OnLogEvent(reqLogEvent1.get());
+    // Bit 0 corresponds to the required group at index 0. Since the event link
+    // did not match, this group should not be satisfied, so the bitmask must be 0.
+    EXPECT_EQ(journeyProducer->mActiveCujs.begin()->second.satisfiedGroupIndices, 0ULL);
+
+    // Send REQUIRED event with matching link: REQUIRED (index 1), field 2 = joinKeyValue
+    std::shared_ptr<LogEvent> reqLogEvent2 = CreateTwoValueLogEvent(
+            requiredAtomId, bucketStartTimeNs + 80, /*arbitrary*/ 0, joinKeyValue);
+    processor->OnLogEvent(reqLogEvent2.get());
+    // Since the event link matched, the required group at index 0 should now
+    // be satisfied, so the bitmask must have only bit 0 set.
+    EXPECT_EQ(journeyProducer->mActiveCujs.begin()->second.satisfiedGroupIndices, 1ULL << 0);
+
+    // Send EXCLUDED event with non-matching link: EXCLUDED (index 0), field 2 = nonJoinKeyValue
+    std::shared_ptr<LogEvent> exclLogEvent1 = CreateTwoValueLogEvent(
+            excludedAtomId, bucketStartTimeNs + 90, /*arbitrary*/ 0, nonJoinKeyValue);
+    processor->OnLogEvent(exclLogEvent1.get());
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);  // Should NOT be excluded
+
+    // Send EXCLUDED event with matching link: EXCLUDED (index 0), field 2 = joinKeyValue
+    std::shared_ptr<LogEvent> exclLogEvent2 = CreateTwoValueLogEvent(
+            excludedAtomId, bucketStartTimeNs + 100, /*arbitrary*/ 0, joinKeyValue);
+    processor->OnLogEvent(exclLogEvent2.get());
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 0u);  // Should be excluded (removed)
+    ASSERT_EQ(journeyProducer->mCompletedCujs.size(), 1u);
+    EXPECT_EQ(journeyProducer->mCompletedCujs.begin()->second.back().state,
+              JourneyMetricProducer::JourneyState::INVALID_CONTAINING_EXCLUDED);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestJourneyMetricReplaceRequiredAndExcluded) {
+    const int64_t configId = 12345;
+    const int uid = 123;
+    const int startAtomId = 100;
+    const int endAtomId = 101;
+    const int requiredAtomId = 102;
+    const int excludedAtomId = 103;
+    const int64_t joinKeyValue = 555;
+
+    StatsdConfig config;
+    config.set_id(configId);
+
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", startAtomId);
+    *config.add_atom_matcher() = startMatcher;
+
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", endAtomId);
+    *config.add_atom_matcher() = endMatcher;
+
+    AtomMatcher requiredMatcher = CreateSimpleAtomMatcher("REQUIRED", requiredAtomId);
+    *config.add_atom_matcher() = requiredMatcher;
+
+    AtomMatcher excludedMatcher = CreateSimpleAtomMatcher("EXCLUDED", excludedAtomId);
+    *config.add_atom_matcher() = excludedMatcher;
+
+    JourneyMetric* journeyMetric = config.add_journey_metric();
+    journeyMetric->set_id(StringToId("JOURNEY1"));
+
+    JourneyStartEvent* startEvent = journeyMetric->mutable_start();
+    startEvent->set_matcher_id(startMatcher.id());
+    *startEvent->mutable_join_key() = CreateDimensions(startAtomId, {1});
+
+    JourneyLinkedEvent* endEvent = journeyMetric->mutable_end();
+    endEvent->set_matcher_id(endMatcher.id());
+    JourneyEventLink* endLink = endEvent->mutable_link();
+    *endLink->mutable_fields_in_event() = CreateDimensions(endAtomId, {2});
+    *endLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    // Add required event
+    OrJourneyEventGroup* requiredGroup = journeyMetric->add_and_required_groups();
+    JourneyLinkedEvent* requiredEvent = requiredGroup->add_events();
+    requiredEvent->set_matcher_id(requiredMatcher.id());
+    JourneyEventLink* requiredLink = requiredEvent->mutable_link();
+    *requiredLink->mutable_fields_in_event() = CreateDimensions(requiredAtomId, {2});
+    *requiredLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    // Add excluded event
+    JourneyLinkedEvent* excludedEvent = journeyMetric->add_excluded_events();
+    excludedEvent->set_matcher_id(excludedMatcher.id());
+    JourneyEventLink* excludedLink = excludedEvent->mutable_link();
+    *excludedLink->mutable_fields_in_event() = CreateDimensions(excludedAtomId, {2});
+    *excludedLink->mutable_fields_in_start() = CreateDimensions(startAtomId, {1});
+
+    ConfigKey key(uid, config.id());
+    uint64_t bucketStartTimeNs = 10000000000;
+    sp<StatsLogProcessor> processor = CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs,
+                                                              config, key, mLogEventFilter);
+
+    // Send Start event to create active CUJ.
+    std::shared_ptr<LogEvent> startLogEvent = CreateTwoValueLogEvent(
+            startAtomId, bucketStartTimeNs + 10, joinKeyValue, /*arbitrary*/ 0);
+    processor->OnLogEvent(startLogEvent.get());
+
+    auto it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    JourneyMetricProducer* journeyProducer =
+            static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+    const JourneyMetricProducer* const originalProducerPtr = journeyProducer;
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 1u);
+
+    // Update config: Change REQUIRED matcher definition (atom ID 102 -> 1020).
+    // This should trigger REPLACE of REQUIRED matcher, and consequently REPLACE of JourneyMetric.
+    StatsdConfig newConfig;
+    newConfig.set_id(configId);
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    AtomMatcher newRequiredMatcher = CreateSimpleAtomMatcher("REQUIRED", 1020);
+    newRequiredMatcher.set_id(requiredMatcher.id());  // Keep same ID
+    *newConfig.add_atom_matcher() = newRequiredMatcher;
+    *newConfig.add_atom_matcher() = excludedMatcher;
+    *newConfig.add_journey_metric() = *journeyMetric;
+
+    uint64_t updateTimeNs = bucketStartTimeNs + 60 * NS_PER_SEC;
+    EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), processor.get()))
+            .Times(1);
+    processor->OnConfigUpdated(updateTimeNs, key, newConfig);
+
+    it = processor->mMetricsManagers.find(key);
+    ASSERT_NE(it, processor->mMetricsManagers.end());
+    journeyProducer = static_cast<JourneyMetricProducer*>(it->second->mAllMetricProducers[0].get());
+
+    // Verify RECREATION (pointer should be different)
+    EXPECT_NE(journeyProducer, originalProducerPtr);
+
+    // Verify active CUJ is lost (since it was recreated)
+    EXPECT_EQ(journeyProducer->mActiveCujs.size(), 0u);
+}
+
+TEST_F(ConfigUpdateE2eTest, TestJourneyMetricPreserveOutputFilter) {
+    const int64_t configId = 12345;
+    const int uid = 123;
+    const int startAtomId = 100;
+    const int endAtomId = 101;
+
+    StatsdConfig config;
+    config.set_id(configId);
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", startAtomId);
+    *config.add_atom_matcher() = startMatcher;
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", endAtomId);
+    *config.add_atom_matcher() = endMatcher;
+
+    // 1. Initial Setup: Configure JourneyMetric with START includeAtom=true at index 0
+    // and END includeAtom=false at index 1.
+    JourneyMetric* journeyMetric = config.add_journey_metric();
+    journeyMetric->set_id(StringToId("JOURNEY1"));
+    JourneyStartEvent* startEvent = journeyMetric->mutable_start();
+    startEvent->set_matcher_id(startMatcher.id());
+    startEvent->mutable_output_filter()->set_include_all(true);
+    JourneyLinkedEvent* endEvent = journeyMetric->mutable_end();
+    endEvent->set_matcher_id(endMatcher.id());
+    endEvent->mutable_output_filter();  // Lightweight
+
+    ConfigKey key(uid, config.id());
+    uint64_t bucketStartTimeNs = 10000000000;
+    sp<StatsLogProcessor> processor = CreateStatsLogProcessor(bucketStartTimeNs, bucketStartTimeNs,
+                                                              config, key, mLogEventFilter);
+
+    auto getJourneyProducer = [&]() -> JourneyMetricProducer* {
+        return static_cast<JourneyMetricProducer*>(
+                processor->mMetricsManagers.at(key)->mAllMetricProducers[0].get());
+    };
+
+    auto checkOutputInfoMap = [&](JourneyMetricProducer* jp) {
+        ASSERT_EQ(jp->mJourneyEventInfoMap.size(), 2u);
+        const auto& startInfo = jp->mJourneyEventInfoMap.at(jp->mStartIndex);
+        EXPECT_EQ(startInfo.role, JourneyMetricProducer::EventRole::START);
+        ASSERT_TRUE(startInfo.outputFilter.has_value());
+        EXPECT_TRUE(startInfo.outputFilter->includeAtom);
+        EXPECT_TRUE(startInfo.outputFilter->fieldMatchers.empty());
+
+        const auto& endInfo = jp->mJourneyEventInfoMap.at(jp->mEndIndex);
+        EXPECT_EQ(endInfo.role, JourneyMetricProducer::EventRole::END);
+        ASSERT_TRUE(endInfo.outputFilter.has_value());
+        EXPECT_FALSE(endInfo.outputFilter->includeAtom);
+        EXPECT_TRUE(endInfo.outputFilter->fieldMatchers.empty());
+    };
+
+    JourneyMetricProducer* journeyProducer = getJourneyProducer();
+    EXPECT_EQ(journeyProducer->mStartIndex, 0);
+    EXPECT_EQ(journeyProducer->mEndIndex, 1);
+    checkOutputInfoMap(journeyProducer);
+
+    const JourneyMetricProducer* const originalProducerPtr = journeyProducer;
+
+    // 2. Config Update: Swap matcher order in config (START/END indices change from 0,1 to 1,0)
+    // while preserving the JourneyMetricProducer instance and verifying mEventOutputInfoMap
+    // is re-keyed correctly.
+    StatsdConfig newConfig;
+    newConfig.set_id(configId);
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_journey_metric() = *journeyMetric;
+
+    uint64_t updateTimeNs = bucketStartTimeNs + 60 * NS_PER_SEC;
+    EXPECT_CALL(*mLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(newConfig), processor.get()))
+            .Times(1);
+    processor->OnConfigUpdated(updateTimeNs, key, newConfig);
+
+    journeyProducer = getJourneyProducer();
+    EXPECT_EQ(journeyProducer, originalProducerPtr);
+    EXPECT_EQ(journeyProducer->mStartIndex, 1);
+    EXPECT_EQ(journeyProducer->mEndIndex, 0);
+    checkOutputInfoMap(journeyProducer);
 }
 
 #else

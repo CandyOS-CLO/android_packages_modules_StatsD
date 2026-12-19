@@ -540,14 +540,21 @@ bool updateConditions(const ConfigKey& key, const StatsdConfig& config,
     return allConditionsValid;
 }
 
-bool updateStates(const StatsdConfig& config, const map<int64_t, uint64_t>& oldStateProtoHashes,
-                  unordered_map<int64_t, int>& stateAtomIdMap,
-                  unordered_map<int64_t, unordered_map<int, int64_t>>& allStateGroupMaps,
+bool updateStates(const ConfigKey& key, const StatsdConfig& config, const sp<UidMap>& uidMap,
+                  const map<int64_t, uint64_t>& oldStateProtoHashes,
+                  const sp<StateManager>& globalStateManager,
+                  const sp<StateManager>& scopedStateManager,
+                  unordered_map<int64_t, SlicedStateInfo>& newStateIdToInfoMap,
                   map<int64_t, uint64_t>& newStateProtoHashes, set<int64_t>& replacedStates,
                   unordered_map<InvalidEntityKey, InvalidConfigReason>& invalidEntities) {
+    unordered_set<int32_t> oldScopedStateAtoms;
+    if (scopedStateManager != nullptr) {
+        oldScopedStateAtoms = scopedStateManager->getTrackedAtomIds();
+    }
+
     // Share with metrics_manager_util.
-    bool allStatesValid = initStates(config, stateAtomIdMap, allStateGroupMaps, newStateProtoHashes,
-                                     invalidEntities);
+    bool allStatesValid = initStates(key, config, uidMap, globalStateManager, scopedStateManager,
+                                     newStateIdToInfoMap, newStateProtoHashes, invalidEntities);
 
     for (const auto& [stateId, stateHash] : oldStateProtoHashes) {
         const auto& it = newStateProtoHashes.find(stateId);
@@ -555,6 +562,7 @@ bool updateStates(const StatsdConfig& config, const map<int64_t, uint64_t>& oldS
             replacedStates.insert(stateId);
         }
     }
+
     return allStatesValid;
 }
 // Returns true if any matchers in the metric activation were replaced.
@@ -774,6 +782,37 @@ bool determineAllMetricUpdateStatuses(
         }
     }
 
+    for (int i = 0; i < config.journey_metric_size(); i++) {
+        const JourneyMetric& metric = config.journey_metric(i);
+        set<int64_t> matcherDependencies;
+        matcherDependencies.insert(metric.start().matcher_id());
+        if (metric.has_end()) {
+            matcherDependencies.insert(metric.end().matcher_id());
+        }
+        for (const auto& intermediary : metric.intermediary()) {
+            matcherDependencies.insert(intermediary.matcher_id());
+        }
+        for (const auto& group : metric.and_required_groups()) {
+            for (const auto& event : group.events()) {
+                matcherDependencies.insert(event.matcher_id());
+            }
+        }
+        for (const auto& excluded : metric.excluded_events()) {
+            matcherDependencies.insert(excluded.matcher_id());
+        }
+        invalidConfigReason = determineMetricUpdateStatus(
+                config, metric, metric.id(), METRIC_TYPE_JOURNEY, matcherDependencies,
+                /*conditionDependencies=*/{}, ::google::protobuf::RepeatedField<int64_t>(),
+                /*conditionLinks=*/{}, oldMetricProducerMap, oldMetricProducers,
+                metricToActivationMap, replacedMatchers, replacedConditions, replacedStates,
+                metricUpdateStatus);
+        if (invalidConfigReason.has_value()) {
+            invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
+                    invalidConfigReason.value();
+            allMetricsValid = false;
+        }
+    }
+
     return allMetricsValid;
 }
 
@@ -826,37 +865,37 @@ sp<MetricProducer> updateMetric(
     return producer;
 }
 
-bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64_t timeBaseNs,
-                   const int64_t currentTimeNs, const sp<StatsPullerManager>& pullerManager,
-                   const unordered_map<int64_t, int>& oldAtomMatchingTrackerMap,
-                   const unordered_map<int64_t, int>& newAtomMatchingTrackerMap,
-                   const set<int64_t>& replacedMatchers,
-                   const vector<sp<AtomMatchingTracker>>& allAtomMatchingTrackers,
-                   const unordered_map<int64_t, int>& conditionTrackerMap,
-                   const set<int64_t>& replacedConditions,
-                   vector<sp<ConditionTracker>>& allConditionTrackers,
-                   const vector<ConditionState>& initialConditionCache,
-                   const unordered_map<int64_t, int>& stateAtomIdMap,
-                   const unordered_map<int64_t, unordered_map<int, int64_t>>& allStateGroupMaps,
-                   const set<int64_t>& replacedStates,
-                   const unordered_map<int64_t, int>& oldMetricProducerMap,
-                   const vector<sp<MetricProducer>>& oldMetricProducers,
-                   const wp<ConfigMetadataProvider> configMetadataProvider,
-                   const unordered_map<int64_t, ConditionProtoAndTracker>& allConditionsMap,
-                   unordered_map<int64_t, int>& newMetricProducerMap,
-                   vector<sp<MetricProducer>>& newMetricProducers,
-                   unordered_map<int, vector<int>>& conditionToMetricMap,
-                   unordered_map<int, vector<int>>& trackerToMetricMap,
-                   set<int64_t>& noReportMetricIds,
-                   unordered_map<int, vector<int>>& activationAtomTrackerToMetricMap,
-                   unordered_map<int, vector<int>>& deactivationAtomTrackerToMetricMap,
-                   vector<int>& metricsWithActivation, set<int64_t>& replacedMetrics,
-                   unordered_map<InvalidEntityKey, InvalidConfigReason>& invalidEntities) {
+bool updateMetrics(
+        const ConfigKey& key, const StatsdConfig& config, const int64_t timeBaseNs,
+        const int64_t currentTimeNs, const sp<StatsPullerManager>& pullerManager,
+        const sp<StateManager>& globalStateManager, const sp<StateManager>& scopedStateManager,
+        const unordered_map<int64_t, int>& oldAtomMatchingTrackerMap,
+        const unordered_map<int64_t, int>& newAtomMatchingTrackerMap,
+        const set<int64_t>& replacedMatchers,
+        const vector<sp<AtomMatchingTracker>>& allAtomMatchingTrackers,
+        const unordered_map<int64_t, int>& conditionTrackerMap,
+        const set<int64_t>& replacedConditions, vector<sp<ConditionTracker>>& allConditionTrackers,
+        const vector<ConditionState>& initialConditionCache,
+        const unordered_map<int64_t, SlicedStateInfo>& newStateIdToInfoMap,
+        const set<int64_t>& replacedStates, const unordered_map<int64_t, int>& oldMetricProducerMap,
+        const vector<sp<MetricProducer>>& oldMetricProducers,
+        const wp<ConfigMetadataProvider> configMetadataProvider,
+        const unordered_map<int64_t, ConditionProtoAndTracker>& allConditionsMap,
+        unordered_map<int64_t, int>& newMetricProducerMap,
+        vector<sp<MetricProducer>>& newMetricProducers,
+        unordered_map<int, vector<int>>& conditionToMetricMap,
+        unordered_map<int, vector<int>>& trackerToMetricMap, set<int64_t>& noReportMetricIds,
+        unordered_map<int, vector<int>>& activationAtomTrackerToMetricMap,
+        unordered_map<int, vector<int>>& deactivationAtomTrackerToMetricMap,
+        vector<int>& metricsWithActivation, set<int64_t>& replacedMetrics,
+        unordered_map<InvalidEntityKey, InvalidConfigReason>& invalidEntities,
+        AsyncTaskQueue& asyncTaskQueue) {
     sp<ConditionWizard> wizard = new ConditionWizard(allConditionTrackers);
     sp<EventMatcherWizard> matcherWizard = new EventMatcherWizard(allAtomMatchingTrackers);
     const int allMetricsCount = config.count_metric_size() + config.duration_metric_size() +
                                 config.event_metric_size() + config.gauge_metric_size() +
-                                config.value_metric_size() + config.kll_metric_size();
+                                config.value_metric_size() + config.kll_metric_size() +
+                                config.journey_metric_size();
     optional<InvalidConfigReason> invalidConfigReason;
     if (config.has_restricted_metrics_delegate_package_name() &&
         allMetricsCount != config.event_metric_size()) {
@@ -893,15 +932,12 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
     // Reserve the maximum amount because invalid metrics are rare
     int metricIndex = 0;
     newMetricProducers.reserve(allMetricsCount);
-    const set<int> atomsAllowedFromAnyUid(config.whitelisted_atom_ids().begin(),
-                                          config.whitelisted_atom_ids().end());
     for (int i = 0; i < config.count_metric_size(); i++) {
         const CountMetric& metric = config.count_metric(i);
         sp<MetricProducer> producer;
-        invalidConfigReason = isNewCountMetricValid(config, metric, allAtomMatchingTrackers,
-                                                    newAtomMatchingTrackerMap, conditionTrackerMap,
-                                                    stateAtomIdMap, metricToActivationMap,
-                                                    atomsAllowedFromAnyUid, invalidEntities);
+        invalidConfigReason = isNewCountMetricValid(
+                config, metric, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -935,10 +971,10 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                 producer = createCountMetricProducerAndUpdateMetadata(
                         key, config, timeBaseNs, currentTimeNs, metric, metricIndex,
                         newAtomMatchingTrackerMap, conditionTrackerMap, initialConditionCache,
-                        wizard, stateAtomIdMap, allStateGroupMaps, metricToActivationMap,
-                        trackerToMetricMap, conditionToMetricMap, activationAtomTrackerToMetricMap,
+                        wizard, newStateIdToInfoMap, metricToActivationMap, trackerToMetricMap,
+                        conditionToMetricMap, activationAtomTrackerToMetricMap,
                         deactivationAtomTrackerToMetricMap, metricsWithActivation,
-                        configMetadataProvider);
+                        configMetadataProvider, globalStateManager, scopedStateManager);
                 break;
             }
             default: {
@@ -962,8 +998,8 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
         sp<MetricProducer> producer;
         invalidConfigReason = isNewDurationMetricValid(
                 config, metric, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
-                conditionTrackerMap, stateAtomIdMap, metricToActivationMap, allConditionsMap,
-                atomsAllowedFromAnyUid, invalidEntities);
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, allConditionsMap,
+                invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -997,10 +1033,10 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                 producer = createDurationMetricProducerAndUpdateMetadata(
                         key, config, timeBaseNs, currentTimeNs, metric, metricIndex,
                         newAtomMatchingTrackerMap, conditionTrackerMap, initialConditionCache,
-                        wizard, stateAtomIdMap, allStateGroupMaps, metricToActivationMap,
-                        allConditionsMap, trackerToMetricMap, conditionToMetricMap,
-                        activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-                        metricsWithActivation, configMetadataProvider);
+                        wizard, newStateIdToInfoMap, metricToActivationMap, allConditionsMap,
+                        trackerToMetricMap, conditionToMetricMap, activationAtomTrackerToMetricMap,
+                        deactivationAtomTrackerToMetricMap, metricsWithActivation,
+                        configMetadataProvider, globalStateManager, scopedStateManager);
                 break;
             }
             default: {
@@ -1022,10 +1058,9 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
     for (int i = 0; i < config.event_metric_size(); i++) {
         const EventMetric& metric = config.event_metric(i);
         sp<MetricProducer> producer;
-        invalidConfigReason = isNewEventMetricValid(config, metric, allAtomMatchingTrackers,
-                                                    newAtomMatchingTrackerMap, conditionTrackerMap,
-                                                    stateAtomIdMap, metricToActivationMap,
-                                                    atomsAllowedFromAnyUid, invalidEntities);
+        invalidConfigReason = isNewEventMetricValid(
+                config, metric, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -1060,10 +1095,10 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                         key, config, timeBaseNs,
                         config.has_restricted_metrics_delegate_package_name(), metric, metricIndex,
                         newAtomMatchingTrackerMap, conditionTrackerMap, initialConditionCache,
-                        wizard, stateAtomIdMap, allStateGroupMaps, metricToActivationMap,
-                        trackerToMetricMap, conditionToMetricMap, activationAtomTrackerToMetricMap,
+                        wizard, newStateIdToInfoMap, metricToActivationMap, trackerToMetricMap,
+                        conditionToMetricMap, activationAtomTrackerToMetricMap,
                         deactivationAtomTrackerToMetricMap, metricsWithActivation,
-                        configMetadataProvider);
+                        configMetadataProvider, globalStateManager, scopedStateManager);
                 break;
             }
             default: {
@@ -1088,8 +1123,7 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
         sp<MetricProducer> producer;
         invalidConfigReason = isNewNumericValueMetricValid(
                 config, metric, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
-                conditionTrackerMap, stateAtomIdMap, metricToActivationMap, atomsAllowedFromAnyUid,
-                invalidEntities);
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -1123,11 +1157,11 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                 producer = createNumericValueMetricProducerAndUpdateMetadata(
                         key, config, timeBaseNs, currentTimeNs, pullerManager, metric, metricIndex,
                         allAtomMatchingTrackers, newAtomMatchingTrackerMap, conditionTrackerMap,
-                        initialConditionCache, wizard, matcherWizard, stateAtomIdMap,
-                        allStateGroupMaps, metricToActivationMap, trackerToMetricMap,
-                        conditionToMetricMap, activationAtomTrackerToMetricMap,
-                        deactivationAtomTrackerToMetricMap, metricsWithActivation,
-                        configMetadataProvider);
+                        initialConditionCache, wizard, matcherWizard, newStateIdToInfoMap,
+                        metricToActivationMap, trackerToMetricMap, conditionToMetricMap,
+                        activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+                        metricsWithActivation, configMetadataProvider, globalStateManager,
+                        scopedStateManager);
                 break;
             }
             default: {
@@ -1152,8 +1186,7 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
         sp<MetricProducer> producer;
         invalidConfigReason = isNewGaugeMetricValid(
                 config, metric, pullerManager, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
-                conditionTrackerMap, stateAtomIdMap, metricToActivationMap, atomsAllowedFromAnyUid,
-                invalidEntities);
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -1187,11 +1220,11 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                 producer = createGaugeMetricProducerAndUpdateMetadata(
                         key, config, timeBaseNs, currentTimeNs, pullerManager, metric, metricIndex,
                         allAtomMatchingTrackers, newAtomMatchingTrackerMap, conditionTrackerMap,
-                        initialConditionCache, wizard, matcherWizard, stateAtomIdMap,
-                        allStateGroupMaps, metricToActivationMap, trackerToMetricMap,
-                        conditionToMetricMap, activationAtomTrackerToMetricMap,
-                        deactivationAtomTrackerToMetricMap, metricsWithActivation,
-                        configMetadataProvider);
+                        initialConditionCache, wizard, matcherWizard, newStateIdToInfoMap,
+                        metricToActivationMap, trackerToMetricMap, conditionToMetricMap,
+                        activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+                        metricsWithActivation, configMetadataProvider, globalStateManager,
+                        scopedStateManager);
                 break;
             }
             default: {
@@ -1213,10 +1246,9 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
     for (int i = 0; i < config.kll_metric_size(); i++) {
         const KllMetric& metric = config.kll_metric(i);
         sp<MetricProducer> producer;
-        invalidConfigReason =
-                isNewKllMetricValid(config, metric, allAtomMatchingTrackers,
-                                    newAtomMatchingTrackerMap, conditionTrackerMap, stateAtomIdMap,
-                                    metricToActivationMap, atomsAllowedFromAnyUid, invalidEntities);
+        invalidConfigReason = isNewKllMetricValid(
+                config, metric, allAtomMatchingTrackers, newAtomMatchingTrackerMap,
+                conditionTrackerMap, newStateIdToInfoMap, metricToActivationMap, invalidEntities);
         if (invalidConfigReason.has_value()) {
             allMetricsValid = false;
             invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
@@ -1251,11 +1283,69 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
                 producer = createKllMetricProducerAndUpdateMetadata(
                         key, config, timeBaseNs, currentTimeNs, pullerManager, metric, metricIndex,
                         allAtomMatchingTrackers, newAtomMatchingTrackerMap, conditionTrackerMap,
-                        initialConditionCache, wizard, matcherWizard, stateAtomIdMap,
-                        allStateGroupMaps, metricToActivationMap, trackerToMetricMap,
-                        conditionToMetricMap, activationAtomTrackerToMetricMap,
-                        deactivationAtomTrackerToMetricMap, metricsWithActivation,
-                        configMetadataProvider);
+                        initialConditionCache, wizard, matcherWizard, newStateIdToInfoMap,
+                        metricToActivationMap, trackerToMetricMap, conditionToMetricMap,
+                        activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+                        metricsWithActivation, configMetadataProvider, globalStateManager,
+                        scopedStateManager);
+                break;
+            }
+            default: {
+                if (invalidEntities.contains({metric.id(), INVALID_ENTITY_TYPE_METRIC})) {
+                    continue;
+                }
+                allMetricsValid = false;
+                ALOGE("Metric \"%lld\" update state is unknown. This should never happen",
+                      (long long)metric.id());
+                invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] = InvalidConfigReason(
+                        INVALID_CONFIG_REASON_METRIC_UPDATE_STATUS_UNKNOWN, metric.id());
+                continue;
+            }
+        }
+        newMetricProducerMap[metric.id()] = metricIndex;
+        newMetricProducers.push_back(producer);
+        ++metricIndex;
+    }
+
+    for (int i = 0; i < config.journey_metric_size(); i++) {
+        const JourneyMetric& metric = config.journey_metric(i);
+        sp<MetricProducer> producer;
+        invalidConfigReason = isNewJourneyMetricValid(config, metric, allAtomMatchingTrackers,
+                                                      newAtomMatchingTrackerMap,
+                                                      metricToActivationMap, invalidEntities);
+        if (invalidConfigReason.has_value()) {
+            allMetricsValid = false;
+            invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
+                    invalidConfigReason.value();
+            continue;
+        }
+        switch (metricUpdateStatus[metric.id()]) {
+            case UPDATE_PRESERVE: {
+                invalidConfigReason = checkMetricUpdate(config, metric.id(), oldMetricProducerMap,
+                                                        oldMetricProducers, metricToActivationMap,
+                                                        oldAtomMatchingTrackerMap);
+                if (invalidConfigReason.has_value()) {
+                    allMetricsValid = false;
+                    invalidEntities[{metric.id(), INVALID_ENTITY_TYPE_METRIC}] =
+                            invalidConfigReason.value();
+                    continue;
+                }
+                producer = updateMetric(
+                        config, i, metricIndex, metric.id(), allAtomMatchingTrackers,
+                        oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, matcherWizard,
+                        allConditionTrackers, conditionTrackerMap, wizard, oldMetricProducerMap,
+                        oldMetricProducers, metricToActivationMap, allConditionsMap,
+                        trackerToMetricMap, conditionToMetricMap, activationAtomTrackerToMetricMap,
+                        deactivationAtomTrackerToMetricMap, metricsWithActivation);
+                break;
+            }
+            case UPDATE_REPLACE:
+                replacedMetrics.insert(metric.id());
+                [[fallthrough]];  // Intentionally fallthrough to create the new metric producer.
+            case UPDATE_NEW: {
+                producer = createJourneyMetricProducerAndUpdateMetadata(
+                        key, config, timeBaseNs, metric, metricIndex, newAtomMatchingTrackerMap,
+                        wizard, metricToActivationMap, trackerToMetricMap, configMetadataProvider);
                 break;
             }
             default: {
@@ -1287,24 +1377,16 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
         noReportMetricIds.insert(noReportMetric);
     }
 
-    for (size_t i = 0; i < newMetricProducers.size(); i++) {
-        sp<MetricProducer> producer = newMetricProducers[i];
-        int64_t metricId = producer->getMetricId();
-        // Register metrics to StateTrackers
-        for (int atomId : producer->getSlicedStateAtoms()) {
-            // Register listener for atoms that use allowed_log_sources.
-            if (metricUpdateStatus[metricId] != UPDATE_PRESERVE) {
-                StateManager::getInstance().registerListener(atomId, producer);
-            }
-        }
-    }
-
     // Init new/replaced metrics.
     for (size_t i = 0; i < newMetricProducers.size(); i++) {
         int64_t metricId = newMetricProducers[i]->getMetricId();
         if (metricUpdateStatus[metricId] == UPDATE_REPLACE ||
             metricUpdateStatus[metricId] == UPDATE_NEW) {
-            newMetricProducers[i]->prepareFirstBucket();
+            if (flags::async_pulls()) {
+                prepareFirstBucketAsync(asyncTaskQueue, newMetricProducers[i]);
+            } else {
+                newMetricProducers[i]->prepareFirstBucket();
+            }
         }
     }
 
@@ -1316,6 +1398,7 @@ bool updateMetrics(const ConfigKey& key, const StatsdConfig& config, const int64
             oldMetricProducer->onMetricRemove();
         }
     }
+
     return allMetricsValid;
 }
 
@@ -1448,7 +1531,8 @@ bool updateAlerts(const StatsdConfig& config, const int64_t currentTimeNs,
 unordered_map<InvalidEntityKey, InvalidConfigReason> updateStatsdConfig(
         const ConfigKey& key, const StatsdConfig& config, const sp<UidMap>& uidMap,
         const sp<StatsPullerManager>& pullerManager, const sp<AlarmMonitor>& anomalyAlarmMonitor,
-        const sp<AlarmMonitor>& periodicAlarmMonitor, const int64_t timeBaseNs,
+        const sp<AlarmMonitor>& periodicAlarmMonitor, const sp<StateManager>& globalStateManager,
+        const sp<StateManager>& scopedStateManager, const int64_t timeBaseNs,
         const int64_t currentTimeNs, const vector<sp<AtomMatchingTracker>>& oldAtomMatchingTrackers,
         const unordered_map<int64_t, int>& oldAtomMatchingTrackerMap,
         const vector<sp<ConditionTracker>>& oldConditionTrackers,
@@ -1475,14 +1559,13 @@ unordered_map<InvalidEntityKey, InvalidConfigReason> updateStatsdConfig(
         unordered_map<int, vector<int>>& activationTrackerToMetricMap,
         unordered_map<int, vector<int>>& deactivationTrackerToMetricMap,
         vector<int>& metricsWithActivation, map<int64_t, uint64_t>& newStateProtoHashes,
-        set<int64_t>& noReportMetricIds) {
+        set<int64_t>& noReportMetricIds, AsyncTaskQueue& asyncTaskQueue) {
     set<int64_t> replacedMatchers;
     set<int64_t> replacedConditions;
     set<int64_t> replacedStates;
     set<int64_t> replacedMetrics;
     vector<ConditionState> conditionCache;
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> newStateIdToInfoMap;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
 
     if (config.package_certificate_hash_size_bytes() > UINT8_MAX) {
@@ -1511,22 +1594,22 @@ unordered_map<InvalidEntityKey, InvalidConfigReason> updateStatsdConfig(
         ALOGE("updateConditions failed");
     }
 
-    bool allStatesValid =
-            updateStates(config, oldStateProtoHashes, stateAtomIdMap, allStateGroupMaps,
-                         newStateProtoHashes, replacedStates, invalidEntities);
+    bool allStatesValid = updateStates(key, config, uidMap, oldStateProtoHashes, globalStateManager,
+                                       scopedStateManager, newStateIdToInfoMap, newStateProtoHashes,
+                                       replacedStates, invalidEntities);
     if (!allStatesValid) {
         ALOGE("updateStates failed");
     }
 
     bool allMetricsValid = updateMetrics(
-            key, config, timeBaseNs, currentTimeNs, pullerManager, oldAtomMatchingTrackerMap,
-            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
-            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
-            stateAtomIdMap, allStateGroupMaps, replacedStates, oldMetricProducerMap,
-            oldMetricProducers, configMetadataProvider, allConditionsMap, newMetricProducerMap,
-            newMetricProducers, conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
-            activationTrackerToMetricMap, deactivationTrackerToMetricMap, metricsWithActivation,
-            replacedMetrics, invalidEntities);
+            key, config, timeBaseNs, currentTimeNs, pullerManager, globalStateManager,
+            scopedStateManager, oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap,
+            replacedMatchers, newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
+            newConditionTrackers, conditionCache, newStateIdToInfoMap, replacedStates,
+            oldMetricProducerMap, oldMetricProducers, configMetadataProvider, allConditionsMap,
+            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
+            noReportMetricIds, activationTrackerToMetricMap, deactivationTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, asyncTaskQueue);
     if (!allMetricsValid) {
         ALOGE("updateMetrics failed");
     }
@@ -1545,6 +1628,10 @@ unordered_map<InvalidEntityKey, InvalidConfigReason> updateStatsdConfig(
     // Alarms do not have any state, so we can reuse the initialization logic.
     if (!allAlarmsValid) {
         ALOGE("initAlarms failed");
+    }
+
+    if (scopedStateManager != nullptr) {
+        scopedStateManager->trimStateTrackers();
     }
 
     return invalidEntities;

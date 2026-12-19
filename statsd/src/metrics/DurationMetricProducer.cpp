@@ -79,14 +79,13 @@ DurationMetricProducer::DurationMetricProducer(
         const int startIndex, const int stopIndex, const int stopAllIndex, const bool nesting,
         const sp<ConditionWizard>& wizard, const uint64_t protoHash,
         const FieldMatcher& internalDimensions, const int64_t timeBaseNs, const int64_t startTimeNs,
-        const wp<ConfigMetadataProvider> configMetadataProvider,
+        const wp<ConfigMetadataProvider> configMetadataProvider, const StateInfoMap& stateInfoMap,
         const unordered_map<int, shared_ptr<Activation>>& eventActivationMap,
-        const unordered_map<int, vector<shared_ptr<Activation>>>& eventDeactivationMap,
-        const vector<int>& slicedStateAtoms,
-        const unordered_map<int, unordered_map<int, int64_t>>& stateGroupMap)
+        const unordered_map<int, vector<shared_ptr<Activation>>>& eventDeactivationMap)
     : MetricProducer(metric.id(), key, timeBaseNs, conditionIndex, initialConditionCache, wizard,
-                     protoHash, eventActivationMap, eventDeactivationMap, slicedStateAtoms,
-                     stateGroupMap, getAppUpgradeBucketSplit(metric), configMetadataProvider),
+                     protoHash, eventActivationMap, eventDeactivationMap,
+                     getAppUpgradeBucketSplit(metric), configMetadataProvider, stateInfoMap,
+                     /*isPulled=*/false),
       mAggregationType(metric.aggregation_type()),
       mStartIndex(startIndex),
       mStopIndex(stopIndex),
@@ -136,14 +135,6 @@ DurationMetricProducer::DurationMetricProducer(
     }
     mUnSlicedPartCondition = ConditionState::kUnknown;
 
-    for (const auto& stateLink : metric.state_link()) {
-        Metric2State ms;
-        ms.stateAtomId = stateLink.state_atom_id();
-        translateFieldMatcher(stateLink.fields_in_what(), &ms.metricFields);
-        translateFieldMatcher(stateLink.fields_in_state(), &ms.stateFields);
-        mMetric2StateLinks.push_back(ms);
-    }
-
     mUseWhatDimensionAsInternalDimension = equalDimensions(mDimensionsInWhat, mInternalDimensions);
     if (mWizard != nullptr && mConditionTrackerIndex >= 0 &&
             mMetric2ConditionLinks.size() == 1) {
@@ -158,8 +149,9 @@ DurationMetricProducer::DurationMetricProducer(
 
     initTrueDimensions(whatIndex, startTimeNs);
     mConditionTimer.newBucketStart(mCurrentBucketStartTimeNs, mCurrentBucketStartTimeNs);
-    mConditionTimer.onConditionChanged(mIsActive && mCondition == ConditionState::kTrue,
-                                       mCurrentBucketStartTimeNs);
+    mConditionTimer.onConditionChanged(
+            mInternalActivationState.isActive && mCondition == ConditionState::kTrue,
+            mCurrentBucketStartTimeNs);
 }
 
 DurationMetricProducer::~DurationMetricProducer() {
@@ -228,7 +220,11 @@ void DurationMetricProducer::initTrueDimensions(const int whatIndex, const int64
     if (whatIndex == -1) {
         return;
     }
-    const map<HashableDimensionKey, int>* slicedWhatMap = mWizard->getSlicedDimensionMap(whatIndex);
+    const optional<map<HashableDimensionKey, int>> slicedWhatMap =
+            mWizard->getSlicedDimensionMap(whatIndex);
+    if (!slicedWhatMap.has_value()) {
+        return;
+    }
     for (const auto& [internalDimKey, count] : *slicedWhatMap) {
         for (int i = 0; i < count; i++) {
             // Fake start events.
@@ -270,12 +266,14 @@ void DurationMetricProducer::onStateChanged(const int64_t eventTimeNs, const int
                                             const FieldValue& oldState,
                                             const FieldValue& newState) {
     std::lock_guard lock(mMutex);
+    flushIfNeededLocked(eventTimeNs);
+
+    const StateInfo& stateInfo = mStateInfoMap.at(atomId);
+
     // Check if this metric has a StateMap. If so, map the new state value to
     // the correct state group id.
     FieldValue newStateCopy = newState;
-    mapStateValue(atomId, &newStateCopy);
-
-    flushIfNeededLocked(eventTimeNs);
+    mapStateValue(stateInfo, &newStateCopy);
 
     // Each duration tracker is mapped to a different whatKey (a set of values from the
     // dimensionsInWhat fields). We notify all trackers iff the primaryKey field values from the
@@ -288,7 +286,8 @@ void DurationMetricProducer::onStateChanged(const int64_t eventTimeNs, const int
     // If the state change primaryKey = uid: 1001, we only notify DurationTracker1 of a state
     // change.
     for (auto& whatIt : mCurrentSlicedDurationTrackerMap) {
-        if (!containsLinkedStateValues(whatIt.first, primaryKey, mMetric2StateLinks, atomId)) {
+        if (!containsLinkedStateValues(whatIt.first, primaryKey, stateInfo.metricFields,
+                                       stateInfo.stateFields)) {
             continue;
         }
         whatIt.second->onStateChanged(eventTimeNs, atomId, newStateCopy);
@@ -339,17 +338,21 @@ void DurationMetricProducer::onSlicedConditionMayChangeLocked_opt1(const int64_t
     // The condition change is from the unsliced predicates.
     // We need to find out the true dimensions from the sliced predicate and flip their condition
     // state based on the new unsliced condition state.
-    if (dimensionsChangedToTrue == nullptr || dimensionsChangedToFalse == nullptr ||
+    if (!dimensionsChangedToTrue.has_value() || !dimensionsChangedToFalse.has_value() ||
         (dimensionsChangedToTrue->empty() && dimensionsChangedToFalse->empty())) {
-        const map<HashableDimensionKey, int>* slicedConditionMap =
+        const optional<map<HashableDimensionKey, int>> slicedConditionMap =
                 mWizard->getSlicedDimensionMap(mConditionTrackerIndex);
-        for (auto& whatIt : mCurrentSlicedDurationTrackerMap) {
-            HashableDimensionKey linkedConditionDimensionKey;
-            getDimensionForCondition(whatIt.first.getValues(), mMetric2ConditionLinks[0],
-                                     &linkedConditionDimensionKey);
-            const auto& slicedConditionIt = slicedConditionMap->find(linkedConditionDimensionKey);
-            if (slicedConditionIt != slicedConditionMap->end() && slicedConditionIt->second > 0) {
-                whatIt.second->onConditionChanged(currentUnSlicedPartCondition, eventTime);
+        if (slicedConditionMap.has_value()) {
+            for (auto& whatIt : mCurrentSlicedDurationTrackerMap) {
+                HashableDimensionKey linkedConditionDimensionKey;
+                getDimensionForCondition(whatIt.first.getValues(), mMetric2ConditionLinks[0],
+                                         &linkedConditionDimensionKey);
+                const auto& slicedConditionIt =
+                        slicedConditionMap->find(linkedConditionDimensionKey);
+                if (slicedConditionIt != slicedConditionMap->end() &&
+                    slicedConditionIt->second > 0) {
+                    whatIt.second->onConditionChanged(currentUnSlicedPartCondition, eventTime);
+                }
             }
         }
     } else {
@@ -389,7 +392,7 @@ void DurationMetricProducer::onSlicedConditionMayChangeLocked(bool overallCondit
                                                               const int64_t eventTime) {
     VLOG("Metric %lld onSlicedConditionMayChange", (long long)mMetricId);
 
-    if (!mIsActive) {
+    if (!mInternalActivationState.isActive) {
         return;
     }
 
@@ -432,9 +435,9 @@ void DurationMetricProducer::onActiveStateChangedLocked(const int64_t eventTimeN
 void DurationMetricProducer::onConditionChangedLocked(const bool conditionMet,
                                                       const int64_t eventTime) {
     VLOG("Metric %lld onConditionChanged", (long long)mMetricId);
-    mCondition = conditionMet ? ConditionState::kTrue : ConditionState::kFalse;
+    mCondition = toConditionState(conditionMet);
 
-    if (!mIsActive) {
+    if (!mInternalActivationState.isActive) {
         return;
     }
 
@@ -459,10 +462,13 @@ void DurationMetricProducer::clearPastBucketsLocked(const int64_t dumpTimeNs) {
     mPastBuckets.clear();
 }
 
-void DurationMetricProducer::onDumpReportLocked(
-        const int64_t dumpTimeNs, const bool include_current_partial_bucket, const bool erase_data,
-        const DumpLatency dumpLatency, std::set<string>* str_set, std::set<int32_t>& usedUids,
-        ProtoOutputStream* protoOutput) {
+void DurationMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
+                                                const bool include_current_partial_bucket,
+                                                const bool erase_data,
+                                                const DumpLatency dumpLatency,
+                                                std::set<string>* str_set,
+                                                std::set<int32_t>& usedUids,
+                                                ProtoOutputStream* protoOutput) {
     if (include_current_partial_bucket) {
         flushLocked(dumpTimeNs);
     } else {
@@ -470,7 +476,7 @@ void DurationMetricProducer::onDumpReportLocked(
     }
 
     protoOutput->write(FIELD_TYPE_INT64 | FIELD_ID_ID, (long long)mMetricId);
-    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, isActiveLocked());
+    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, mInternalActivationState.isActive);
 
     // Data corrupted reason
     writeDataCorruptedReasons(*protoOutput, FIELD_ID_DATA_CORRUPTED_REASON,
@@ -552,7 +558,7 @@ void DurationMetricProducer::onDumpReportLocked(
             // We only write the condition timer value if the metric has a
             // condition and isn't sliced by state or condition.
             // TODO(b/268531762): Slice the condition timer by state and condition
-            if (mConditionTrackerIndex >= 0 && mSlicedStateAtoms.empty() && !mConditionSliced) {
+            if (mConditionTrackerIndex >= 0 && mStateInfoMap.empty() && !mConditionSliced) {
                 protoOutput->write(FIELD_TYPE_INT64 | FIELD_ID_CONDITION_TRUE_NS,
                                    (long long)bucket.mConditionTrueNs);
             }
@@ -602,7 +608,6 @@ void DurationMetricProducer::flushCurrentBucketLocked(const int64_t eventTimeNs,
         }
     }
 
-    StatsdStats::getInstance().noteBucketCount(mMetricId);
     mCurrentBucketStartTimeNs = nextBucketStartTimeNs;
     // Reset mHasHitGuardrail boolean since bucket was reset
     mHasHitGuardrail = false;
@@ -696,7 +701,7 @@ void DurationMetricProducer::handleMatchedLogEventValuesLocked(const size_t matc
         return;
     }
 
-    if (mIsActive) {
+    if (mInternalActivationState.isActive) {
         flushIfNeededLocked(eventTimeNs);
     }
 
@@ -728,15 +733,8 @@ void DurationMetricProducer::handleMatchedLogEventValuesLocked(const size_t matc
     // sliced by.
     std::map<int, HashableDimensionKey> statePrimaryKeys;
 
-    // For states with primary fields, use MetricStateLinks to get the primary
-    // field values from the log event. These values will form a primary key
-    // that will be used to query StateTracker for the correct state value.
-    for (const auto& stateLink : mMetric2StateLinks) {
-        getDimensionForState(values, stateLink, &statePrimaryKeys[stateLink.stateAtomId]);
-    }
-
     // For each sliced state, query StateTracker for the state value using
-    // either the primary key from the previous step or the DEFAULT_DIMENSION_KEY.
+    // either the primary key or the DEFAULT_DIMENSION_KEY.
     //
     // Expected functionality: for any case where the MetricStateLinks are
     // initialized incorrectly (ex. # of state links != # of primary fields, no
@@ -744,17 +742,19 @@ void DurationMetricProducer::handleMatchedLogEventValuesLocked(const size_t matc
     // in the wrong order, etc.), StateTracker will simply return kStateUnknown
     // when queried using an incorrect key.
     HashableDimensionKey stateValuesKey = DEFAULT_DIMENSION_KEY;
-    for (auto atomId : mSlicedStateAtoms) {
+    for (auto const& [atomId, stateInfo] : mStateInfoMap) {
         FieldValue value;
-        if (statePrimaryKeys.find(atomId) != statePrimaryKeys.end()) {
-            // found a primary key for this state, query using the key
-            value = queryStateValue(atomId, statePrimaryKeys[atomId]);
+        if (!stateInfo.metricFields.empty()) {
+            HashableDimensionKey& primaryKey = statePrimaryKeys[atomId];
+            getDimensionForState(values, stateInfo.metricFields, stateInfo.stateFields,
+                                 &primaryKey);
+            value = stateInfo.tracker->getStateValue(primaryKey);
         } else {
             // if no MetricStateLinks exist for this state atom,
             // query using the default dimension key (empty HashableDimensionKey)
-            value = queryStateValue(atomId, DEFAULT_DIMENSION_KEY);
+            value = stateInfo.tracker->getStateValue(DEFAULT_DIMENSION_KEY);
         }
-        mapStateValue(atomId, &value);
+        mapStateValue(stateInfo, &value);
         stateValuesKey.addValue(value);
     }
 
@@ -804,7 +804,7 @@ void DurationMetricProducer::handleMatchedLogEventValuesLocked(const size_t matc
         condition = mCondition == ConditionState::kTrue;
     }
 
-    condition = condition && mIsActive;
+    condition = condition && mInternalActivationState.isActive;
 
     handleStartEvent(MetricDimensionKey(dimensionInWhat, stateValuesKey), conditionKey, condition,
                      eventTimeNs, values);
@@ -821,7 +821,7 @@ size_t DurationMetricProducer::computeBucketSizeLocked(const bool isFullBucket,
     bucketSize += sizeof(int64_t);
 
     // ConditionTrueNanos
-    if (mConditionTrackerIndex >= 0 && mSlicedStateAtoms.empty() && !mConditionSliced) {
+    if (mConditionTrackerIndex >= 0 && mStateInfoMap.empty() && !mConditionSliced) {
         bucketSize += sizeof(int64_t);
     }
 

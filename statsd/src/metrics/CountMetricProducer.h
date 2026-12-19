@@ -44,15 +44,14 @@ struct CountBucket {
 class CountMetricProducer : public MetricProducer {
 public:
     CountMetricProducer(
-            const ConfigKey& key, const CountMetric& countMetric, int conditionIndex,
+            const ConfigKey& key, const CountMetric& countMetric, const int conditionIndex,
             const std::vector<ConditionState>& initialConditionCache,
-            const sp<ConditionWizard>& wizard, const uint64_t protoHash, int64_t timeBaseNs,
-            int64_t startTimeNs, const wp<ConfigMetadataProvider> configMetadataProvider,
+            const sp<ConditionWizard>& wizard, const uint64_t protoHash, const int64_t timeBaseNs,
+            const int64_t startTimeNs, const wp<ConfigMetadataProvider> configMetadataProvider,
+            const StateInfoMap& stateInfoMap,
             const std::unordered_map<int, std::shared_ptr<Activation>>& eventActivationMap = {},
             const std::unordered_map<int, std::vector<std::shared_ptr<Activation>>>&
-                    eventDeactivationMap = {},
-            const std::vector<int>& slicedStateAtoms = {},
-            const std::unordered_map<int, std::unordered_map<int, int64_t>>& stateGroupMap = {});
+                    eventDeactivationMap = {});
 
     virtual ~CountMetricProducer();
 
@@ -71,9 +70,10 @@ protected:
             const std::map<int, HashableDimensionKey>& statePrimaryKeys) override;
 
 private:
-    void onDumpReportLocked(const int64_t dumpTimeNs, const bool include_current_partial_bucket,
-                            const bool erase_data, const DumpLatency dumpLatency,
-                            std::set<std::string>* str_set, std::set<int32_t>& usedUids,
+    void onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
+                            const bool include_current_partial_bucket, const bool erase_data,
+                            const DumpLatency dumpLatency, std::set<std::string>* str_set,
+                            std::set<int32_t>& usedUids,
                             android::util::ProtoOutputStream* protoOutput) override;
 
     void clearPastBucketsLocked(const int64_t dumpTimeNs) override;

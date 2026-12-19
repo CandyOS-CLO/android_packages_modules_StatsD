@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <com_android_os_statsd_flags.h>
+#include <flag_macros.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <private/android_filesystem_config.h>
@@ -115,6 +116,7 @@ TEST(MetricsManagerTest, TestLogSources) {
 
     int32_t atom1 = 10, atom2 = 20, atom3 = 30;
     sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
     EXPECT_CALL(*uidMap, getAppUid(_))
             .Times(4)
             .WillRepeatedly(Invoke([&pkgToUids](const string& pkg) {
@@ -124,7 +126,8 @@ TEST(MetricsManagerTest, TestLogSources) {
                 }
                 return set<int32_t>();
             }));
-    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
     EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
     EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
 
@@ -150,7 +153,8 @@ TEST(MetricsManagerTest, TestLogSources) {
     pullAtomPackages->add_packages("AID_STATSD");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
     EXPECT_TRUE(metricsManager.isConfigValid());
 
     EXPECT_TRUE(metricsManager.mLogSourceHandler->checkLogCredentials(AID_SYSTEM, 100));
@@ -190,6 +194,7 @@ TEST(MetricsManagerTest, TestLogSourcesOnConfigUpdate) {
 
     int32_t atom1 = 10, atom2 = 20, atom3 = 30;
     sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
     EXPECT_CALL(*uidMap, getAppUid(_))
             .Times(8)
             .WillRepeatedly(Invoke([&pkgToUids](const string& pkg) {
@@ -199,7 +204,8 @@ TEST(MetricsManagerTest, TestLogSourcesOnConfigUpdate) {
                 }
                 return set<int32_t>();
             }));
-    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
     EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
     EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
 
@@ -222,7 +228,8 @@ TEST(MetricsManagerTest, TestLogSourcesOnConfigUpdate) {
     pullAtomPackages->add_packages("AID_STATSD");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
     EXPECT_TRUE(metricsManager.isConfigValid());
 
     // Update with new allowed log sources.
@@ -242,7 +249,7 @@ TEST(MetricsManagerTest, TestLogSourcesOnConfigUpdate) {
     pullAtomPackages->add_packages("AID_ADB");
 
     metricsManager.updateConfig(newConfig, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
-                                periodicAlarmMonitor);
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
     EXPECT_TRUE(metricsManager.isConfigValid());
 
     EXPECT_THAT(app2Uids, Each(ResultOf(
@@ -311,7 +318,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(MetricsManagerTest, TestCheckLogCredentialsAllowlistedAtom) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
@@ -320,7 +328,8 @@ TEST(MetricsManagerTest, TestCheckLogCredentialsAllowlistedAtom) {
     config.add_whitelisted_atom_ids(4);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     const int32_t customAppUid = AID_APP_START + 1;
     LogEvent event(customAppUid /* uid */, 0 /* pid */);
@@ -334,43 +343,45 @@ TEST(MetricsManagerTest, TestCheckLogCredentialsAllowlistedAtom) {
     EXPECT_TRUE(metricsManager.checkLogCredentials(event));
 }
 
-TEST(MetricsManagerTest, TestAllowlistedAtomStateTracker) {
+TEST(MetricsManagerTest, TestStateGlobalAtomAllowedFromAnyUid) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
     StatsdConfig config = buildGoodConfig(kConfigId);
     config.add_allowed_log_source("AID_SYSTEM");
-    config.add_whitelisted_atom_ids(3);
-    config.add_whitelisted_atom_ids(4);
+    config.add_whitelisted_atom_ids(util::SCREEN_STATE_CHANGED);
 
     State state;
     state.set_id(1);
-    state.set_atom_id(3);
+    state.set_atom_id(util::SCREEN_STATE_CHANGED);
 
     *config.add_state() = state;
 
     config.mutable_count_metric(0)->add_slice_by_state(state.id());
-    int64_t countMetricId = config.count_metric(0).id();
 
-    StateManager::getInstance().clear();
-
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  globalStateManager, queue);
 
-    EXPECT_EQ(0, StateManager::getInstance().getStateTrackersCount());
+    EXPECT_EQ(0, globalStateManager->getStateTrackersCount());
 
     if (flags::partial_invalid_configs()) {
         EXPECT_TRUE(metricsManager.isConfigValid());
         auto& invalidEntities = metricsManager.mInvalidEntities;
-        EXPECT_THAT(invalidEntities.size(), 1);
-        InvalidConfigReason reason =
-                invalidEntities[InvalidEntityKey{countMetricId, INVALID_ENTITY_TYPE_METRIC}];
-        EXPECT_EQ(reason.reason,
-                  INVALID_CONFIG_REASON_METRIC_SLICED_STATE_ATOM_ALLOWED_FROM_ANY_UID);
-        ASSERT_TRUE(reason.metricId.has_value());
-        EXPECT_EQ(reason.metricId.value(), countMetricId);
+        EXPECT_THAT(invalidEntities.size(), 2);
+        InvalidEntityKey key1 = {util::SCREEN_STATE_CHANGED, INVALID_ENTITY_TYPE_STATE};
+        EXPECT_EQ(invalidEntities[key1],
+                  createInvalidConfigReasonWithState(
+                          INVALID_CONFIG_REASON_STATE_GLOBAL_ATOM_ALLOWED_FROM_ANY_UID, 1,
+                          util::SCREEN_STATE_CHANGED));
+        InvalidEntityKey key2 = {StringToId("Count"), INVALID_ENTITY_TYPE_METRIC};
+        EXPECT_EQ(invalidEntities[key2],
+                  createInvalidConfigReasonWithState(INVALID_CONFIG_REASON_METRIC_STATE_NOT_FOUND,
+                                                     StringToId("Count"), 1));
     } else {
         EXPECT_FALSE(metricsManager.isConfigValid());
     }
@@ -378,7 +389,8 @@ TEST(MetricsManagerTest, TestAllowlistedAtomStateTracker) {
 
 TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfig) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
@@ -387,7 +399,8 @@ TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfig) {
     config.set_restricted_metrics_delegate_package_name("rm");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     if (isAtLeastU()) {
         EXPECT_TRUE(metricsManager.isConfigValid());
@@ -401,7 +414,8 @@ TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfig) {
 
 TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfigUpdate) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
@@ -410,11 +424,12 @@ TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfigUpdate) {
     config.set_restricted_metrics_delegate_package_name("rm");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     StatsdConfig config2 = buildGoodRestrictedConfig();
     metricsManager.updateConfig(config, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
-                                periodicAlarmMonitor);
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
 
     if (isAtLeastU()) {
         EXPECT_TRUE(metricsManager.isConfigValid());
@@ -428,7 +443,8 @@ TEST_P(MetricsManagerTest_SPlus, TestRestrictedMetricsConfigUpdate) {
 
 TEST(MetricsManagerTest, TestMaxMetricsMemoryKb) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = 8 * 1024;
@@ -438,7 +454,8 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKb) {
     config.set_max_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     EXPECT_EQ(memoryLimitKb, metricsManager.getMaxMetricsBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
@@ -446,7 +463,8 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKb) {
 
 TEST(MetricsManagerTest, TestMaxMetricsMemoryKbOnConfigUpdate) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = 8 * 1024;
@@ -456,7 +474,8 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKbOnConfigUpdate) {
     config.set_max_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     EXPECT_EQ(memoryLimitKb, metricsManager.getMaxMetricsBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
@@ -468,14 +487,15 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKbOnConfigUpdate) {
     newConfig.set_max_metrics_memory_kb(newMemoryLimitKb);
 
     metricsManager.updateConfig(newConfig, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
-                                periodicAlarmMonitor);
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
     EXPECT_EQ(newMemoryLimitKb, metricsManager.getMaxMetricsBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
 }
 
 TEST(MetricsManagerTest, TestMaxMetricsMemoryKbInvalid) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = (StatsdStats::kHardMaxMetricsBytesPerConfig / 1024) + 1;
@@ -486,7 +506,8 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKbInvalid) {
     config.set_max_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     // Since 20MB + 1B is invalid for the memory limit, we default back to 2MB
     EXPECT_EQ(defaultMemoryLimit, metricsManager.getMaxMetricsBytes());
@@ -495,7 +516,8 @@ TEST(MetricsManagerTest, TestMaxMetricsMemoryKbInvalid) {
 
 TEST(MetricsManagerTest, TestGetTriggerMemoryKb) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = 8 * 1024;
@@ -505,7 +527,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKb) {
     config.set_soft_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     EXPECT_EQ(memoryLimitKb, metricsManager.getTriggerGetDataBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
@@ -513,7 +536,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKb) {
 
 TEST(MetricsManagerTest, TestGetTriggerMemoryKbOnConfigUpdate) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = 8 * 1024;
@@ -523,7 +547,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbOnConfigUpdate) {
     config.set_soft_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     EXPECT_EQ(memoryLimitKb, metricsManager.getTriggerGetDataBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
@@ -535,14 +560,15 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbOnConfigUpdate) {
     newConfig.set_soft_metrics_memory_kb(newMemoryLimitKb);
 
     metricsManager.updateConfig(newConfig, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
-                                periodicAlarmMonitor);
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
     EXPECT_EQ(newMemoryLimitKb, metricsManager.getTriggerGetDataBytes() / 1024);
     EXPECT_TRUE(metricsManager.isConfigValid());
 }
 
 TEST(MetricsManagerTest, TestGetTriggerMemoryKbInvalid) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t memoryLimitKb = (StatsdStats::kHardMaxTriggerGetDataBytes / 1024) + 1;
@@ -553,7 +579,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbInvalid) {
     config.set_soft_metrics_memory_kb(memoryLimitKb);
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     // Since 10MB + 1B is invalid for the memory limit, we default back to 192KB
     EXPECT_EQ(defaultMemoryLimit, metricsManager.getTriggerGetDataBytes());
@@ -562,7 +589,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbInvalid) {
 
 TEST(MetricsManagerTest, TestGetTriggerMemoryKbUnset) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     size_t defaultMemoryLimit = StatsdStats::kDefaultBytesPerConfigTriggerGetData;
@@ -571,7 +599,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbUnset) {
     config.add_allowed_log_source("AID_SYSTEM");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     // Since the memory limit is unset, we default back to 192KB
     EXPECT_EQ(defaultMemoryLimit, metricsManager.getTriggerGetDataBytes());
@@ -580,7 +609,8 @@ TEST(MetricsManagerTest, TestGetTriggerMemoryKbUnset) {
 
 TEST(MetricsManagerTest, TestInvalidEntitiesClearedOnConfigUpdate) {
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
@@ -588,7 +618,8 @@ TEST(MetricsManagerTest, TestInvalidEntitiesClearedOnConfigUpdate) {
     config.add_allowed_log_source("AID_SYSTEM");
 
     MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  sp<StateManager>::make(queue), queue);
 
     InvalidConfigReason invalidConfigReason =
             metricsManager.mInvalidEntities[{kMetricId, INVALID_ENTITY_TYPE_METRIC}];
@@ -597,7 +628,7 @@ TEST(MetricsManagerTest, TestInvalidEntitiesClearedOnConfigUpdate) {
 
     StatsdConfig newConfig = buildGoodEventConfig();
     metricsManager.updateConfig(newConfig, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
-                                periodicAlarmMonitor);
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
 
     EXPECT_EQ(metricsManager.mInvalidEntities.size(), 0);
     EXPECT_TRUE(metricsManager.isConfigValid());
@@ -606,34 +637,444 @@ TEST(MetricsManagerTest, TestInvalidEntitiesClearedOnConfigUpdate) {
 TEST(MetricsManagerTest, TestInvalidConfigByteSize) {
     StatsdStats::getInstance().reset();
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
     StatsdConfig config = buildInvalidEventConfig();
 
-    auto metricsManager =
-            sp<MetricsManager>::make(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                     pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+    auto metricsManager = sp<MetricsManager>::make(
+            kConfigKey, config, timeBaseSec, timeBaseSec, uidMap, pullerManager,
+            anomalyAlarmMonitor, periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
     EXPECT_TRUE(metricsManager->isConfigValid());
-    EXPECT_EQ(metricsManager->byteSize(), 0L);
+    EXPECT_EQ(metricsManager->getByteSizeInfo().totalBytes, 0L);
 }
 
 TEST(MetricsManagerTest, TestGoodConfigByteSize) {
     StatsdStats::getInstance().reset();
     sp<UidMap> uidMap;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
 
     StatsdConfig config = buildGoodEventConfig();
 
-    auto metricsManager =
-            sp<MetricsManager>::make(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
-                                     pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor);
+    auto metricsManager = sp<MetricsManager>::make(
+            kConfigKey, config, timeBaseSec, timeBaseSec, uidMap, pullerManager,
+            anomalyAlarmMonitor, periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
 
     EXPECT_TRUE(metricsManager->isConfigValid());
-    EXPECT_EQ(metricsManager->byteSize(), 0L);
+    EXPECT_EQ(metricsManager->getByteSizeInfo().totalBytes, 0L);
+}
+
+TEST(MetricsManagerTest, TestScopedStateManagerInitialization) {
+    sp<UidMap> uidMap = new UidMap();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
+
+    // Config without scoped_state_atom
+    StatsdConfig config1 = buildGoodEventConfig();
+    config1.add_allowed_log_source("AID_SYSTEM");
+
+    MetricsManager metricsManager1(kConfigKey, config1, timeBaseSec, timeBaseSec, uidMap,
+                                   pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                   globalStateManager, queue);
+    EXPECT_EQ(metricsManager1.mScopedStateManager, nullptr);
+
+    // Config with scoped_state_atom
+    StatsdConfig config2 = buildGoodEventConfig();
+    config2.add_allowed_log_source("AID_SYSTEM");
+    config2.add_scoped_state_atom()->set_atom_id(100);
+
+    MetricsManager metricsManager2(kConfigKey, config2, timeBaseSec, timeBaseSec, uidMap,
+                                   pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                   globalStateManager, queue);
+    EXPECT_NE(metricsManager2.mScopedStateManager, nullptr);
+}
+
+TEST_WITH_FLAGS(MetricsManagerTest, TestScopedStateManagerFiltering,
+                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                    async_pulls))) {
+    string app1 = "app1";
+    int32_t app1Uid = 10001;
+    int32_t unauthorizedUid = 10002;
+    int32_t scopedAtomId = util::SCREEN_STATE_CHANGED;
+    int32_t whitelistedScopedAtomId = util::PLUGGED_STATE_CHANGED;
+
+    sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
+    EXPECT_CALL(*uidMap, getAppUid(app1)).WillRepeatedly(Return(set<int32_t>{app1Uid}));
+
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*queue, stopThread);
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
+    EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
+    EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
+
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
+
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    config.add_allowed_log_source(app1);
+    config.add_scoped_state_atom()->set_atom_id(scopedAtomId);
+    config.add_scoped_state_atom()->set_atom_id(whitelistedScopedAtomId);
+    config.add_whitelisted_atom_ids(whitelistedScopedAtomId);
+
+    MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  globalStateManager, queue);
+    ASSERT_NE(metricsManager.mScopedStateManager, nullptr);
+
+    sp<StrictMock<MockStateListener>> listener = new StrictMock<MockStateListener>();
+    metricsManager.mScopedStateManager->addStateTracker(scopedAtomId)->registerListener(listener);
+    metricsManager.mScopedStateManager->addStateTracker(whitelistedScopedAtomId)
+            ->registerListener(listener);
+
+    // 1. Regular Scoped Atom: Allowed UID -> Processed
+    std::unique_ptr<LogEvent> event1 = CreateScreenStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 100, android::view::DisplayStateEnum::DISPLAY_STATE_ON,
+            app1Uid);
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(1);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(1).WillRepeatedly(Return(true));
+    EXPECT_CALL(*listener, onStateChanged(_, scopedAtomId, _, _, _)).Times(1);
+    metricsManager.onLogEvent(*event1);
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+
+    // 2. Regular Scoped Atom: Unauthorized UID -> Ignored
+    std::unique_ptr<LogEvent> event2 = CreateScreenStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 200, android::view::DisplayStateEnum::DISPLAY_STATE_OFF,
+            unauthorizedUid);
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(0);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(0);
+    EXPECT_CALL(*listener, onStateChanged(_, scopedAtomId, _, _, _)).Times(0);
+    metricsManager.onLogEvent(*event2);
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+
+    // 3. Whitelisted Scoped Atom: Unauthorized UID -> Processed
+    std::unique_ptr<LogEvent> event3 = CreateBatteryStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 300, BatteryPluggedStateEnum::BATTERY_PLUGGED_AC,
+            unauthorizedUid);
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(1);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(1).WillRepeatedly(Return(true));
+    EXPECT_CALL(*listener, onStateChanged(_, whitelistedScopedAtomId, _, _, _)).Times(1);
+    metricsManager.onLogEvent(*event3);
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+    waitAndStopAsyncQueueThread(*queue, stopThread, queueThread);
+}
+
+TEST_WITH_FLAGS(MetricsManagerTest, TestScopedStateManagerConfigUpdate_Modify,
+                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                    async_pulls))) {
+    string app1 = "app1";
+    int32_t app1Uid = 10001;
+    string app2 = "app2";
+    int32_t app2Uid = 10002;
+    int32_t atom1 = util::SCREEN_STATE_CHANGED;
+    int32_t atom2 = util::PLUGGED_STATE_CHANGED;
+
+    sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
+    EXPECT_CALL(*uidMap, getAppUid(app1)).WillRepeatedly(Return(set<int32_t>{app1Uid}));
+    EXPECT_CALL(*uidMap, getAppUid(app2)).WillRepeatedly(Return(set<int32_t>{app2Uid}));
+
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*queue, stopThread);
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
+    EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
+    EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
+
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
+
+    // Start with scoped atom1 and app1 allowed.
+    StatsdConfig config1;
+    config1.set_id(kConfigId);
+    config1.add_allowed_log_source(app1);
+    config1.add_scoped_state_atom()->set_atom_id(atom1);
+
+    MetricsManager metricsManager(kConfigKey, config1, timeBaseSec, timeBaseSec, uidMap,
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  globalStateManager, queue);
+    ASSERT_NE(metricsManager.mScopedStateManager, nullptr);
+    sp<StrictMock<MockStateListener>> listener = new StrictMock<MockStateListener>();
+    metricsManager.mScopedStateManager->addStateTracker(atom1)->registerListener(listener);
+
+    // app1 is allowed for atom1.
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(1);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(1).WillRepeatedly(Return(true));
+    EXPECT_CALL(*listener, onStateChanged(_, atom1, _, _, _)).Times(1);
+    metricsManager.onLogEvent(*CreateScreenStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 100, android::view::DisplayStateEnum::DISPLAY_STATE_ON,
+            app1Uid));
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+
+    // Update with DIFFERENT allowed source (app2) and DIFFERENT scoped atom (atom2).
+    StatsdConfig config2;
+    config2.set_id(kConfigId);
+    config2.add_allowed_log_source(app2);
+    config2.add_scoped_state_atom()->set_atom_id(atom2);
+
+    metricsManager.updateConfig(config2, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
+    ASSERT_NE(metricsManager.mScopedStateManager, nullptr);
+    metricsManager.mScopedStateManager->addStateTracker(atom2)->registerListener(listener);
+
+    // app1 is NO LONGER allowed for atom2.
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(0);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(0);
+    EXPECT_CALL(*listener, onStateChanged(_, _, _, _, _)).Times(0);
+    metricsManager.onLogEvent(*CreateBatteryStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 200, BatteryPluggedStateEnum::BATTERY_PLUGGED_AC, app1Uid));
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+
+    // app2 IS NOW allowed for atom2.
+    EXPECT_CALL(*listener, prepareForAsyncEvent(_)).Times(1);
+    EXPECT_CALL(*listener, shouldRunAsync()).Times(1).WillRepeatedly(Return(true));
+    EXPECT_CALL(*listener, onStateChanged(_, atom2, _, _, _)).Times(1);
+    metricsManager.onLogEvent(*CreateBatteryStateChangedEvent(
+            timeBaseSec * NS_PER_SEC + 300, BatteryPluggedStateEnum::BATTERY_PLUGGED_NONE,
+            app2Uid));
+    waitForAsyncThread(*queue);
+    Mock::VerifyAndClearExpectations(listener.get());
+    waitAndStopAsyncQueueThread(*queue, stopThread, queueThread);
+}
+
+TEST(MetricsManagerTest, TestScopedStateManagerConfigUpdate_Remove) {
+    string app1 = "app1";
+    sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
+    EXPECT_CALL(*uidMap, getAppUid(app1)).WillRepeatedly(Return(set<int32_t>{10001}));
+
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
+    EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
+    EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
+
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
+
+    // Config with a scoped atom.
+    StatsdConfig configWithScoped;
+    configWithScoped.set_id(kConfigId);
+    configWithScoped.add_allowed_log_source(app1);
+    configWithScoped.add_scoped_state_atom()->set_atom_id(100);
+
+    MetricsManager metricsManager(kConfigKey, configWithScoped, timeBaseSec, timeBaseSec, uidMap,
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  globalStateManager, queue);
+    ASSERT_NE(metricsManager.mScopedStateManager, nullptr);
+
+    // Update to config WITHOUT scoped atoms.
+    StatsdConfig configWithoutScoped;
+    configWithoutScoped.set_id(kConfigId);
+
+    metricsManager.updateConfig(configWithoutScoped, timeBaseSec, timeBaseSec, anomalyAlarmMonitor,
+                                periodicAlarmMonitor, sp<StateManager>::make(queue));
+    EXPECT_EQ(metricsManager.mScopedStateManager, nullptr);
+}
+
+TEST(MetricsManagerTest, TestScopedAndGlobalStateManagerCoexistence) {
+    string app1 = "app1";
+    int32_t app1Uid = 10001;
+    int32_t scopedAtomId = util::PLUGGED_STATE_CHANGED;
+    int32_t globalAtomId = util::SCREEN_STATE_CHANGED;
+
+    sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
+    EXPECT_CALL(*uidMap, getAppUid(app1)).WillRepeatedly(Return(set<int32_t>{app1Uid}));
+
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
+    EXPECT_CALL(*pullerManager, RegisterPullUidProvider(kConfigKey, _)).Times(1);
+    EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(kConfigKey, _)).Times(1);
+
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
+
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    config.add_allowed_log_source(app1);
+    config.add_scoped_state_atom()->set_atom_id(scopedAtomId);
+
+    auto matcher1 = config.add_atom_matcher();
+    matcher1->set_id(123);
+    matcher1->mutable_simple_atom_matcher()->set_atom_id(globalAtomId);
+
+    auto matcher2 = config.add_atom_matcher();
+    matcher2->set_id(456);
+    matcher2->mutable_simple_atom_matcher()->set_atom_id(scopedAtomId);
+
+    auto state1 = config.add_state();
+    state1->set_id(789);
+    state1->set_atom_id(globalAtomId);
+
+    auto metric = config.add_count_metric();
+    metric->set_id(111);
+    metric->set_what(123);            // matcher1
+    metric->add_slice_by_state(789);  // global state
+
+    auto state2 = config.add_state();
+    state2->set_id(456);
+    state2->set_atom_id(scopedAtomId);
+
+    auto metric2 = config.add_count_metric();
+    metric2->set_id(222);
+    metric2->set_what(456);            // matcher2
+    metric2->add_slice_by_state(456);  // scoped state
+
+    MetricsManager metricsManager(kConfigKey, config, timeBaseSec, timeBaseSec, uidMap,
+                                  pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
+                                  globalStateManager, queue);
+    EXPECT_TRUE(metricsManager.isConfigValid());
+    ASSERT_NE(metricsManager.mScopedStateManager, nullptr);
+
+    // Verify that scopedAtomId is tracked in SCOPED state manager.
+    EXPECT_NE(metricsManager.mScopedStateManager->getStateTrackerOrNull(scopedAtomId), nullptr);
+
+    // Verify that globalAtomId is not tracked in SCOPED state manager.
+    EXPECT_EQ(metricsManager.mScopedStateManager->getStateTrackerOrNull(globalAtomId), nullptr);
+}
+
+TEST(MetricsManagerTest, TestRejectedAtomsStatsdStats) {
+    StatsdConfig config;
+    config.set_id(12345);
+    config.add_allowed_log_source("AID_SYSTEM");
+
+    // Add an atom matcher for atom 200 so it is interesting to this config.
+    auto atomMatcher = config.add_atom_matcher();
+    atomMatcher->set_id(111);
+    auto simpleAtomMatcher = atomMatcher->mutable_simple_atom_matcher();
+    simpleAtomMatcher->set_atom_id(200);
+
+    sp<MockUidMap> uidMap = new StrictMock<MockUidMap>();
+    EXPECT_CALL(*uidMap, getHostUidOrSelf(_)).WillRepeatedly(ReturnArg<0>());
+    EXPECT_CALL(*uidMap, getAppUid(_)).WillRepeatedly(Return(set<int32_t>()));
+
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>(queue);
+    EXPECT_CALL(*pullerManager, RegisterPullUidProvider(ConfigKey(0, 12345), _)).Times(AnyNumber());
+    EXPECT_CALL(*pullerManager, UnregisterPullUidProvider(ConfigKey(0, 12345), _))
+            .Times(AnyNumber());
+
+    MetricsManager metricsManager(ConfigKey(0, 12345), config, 1000, 1000, uidMap, pullerManager,
+                                  nullptr, nullptr, sp<StateManager>::make(queue), queue);
+
+    StatsdStats::getInstance().reset();
+    StatsdStats::getInstance().noteConfigReceived(ConfigKey(0, 12345), 2, 3, 4, 5, {}, {});
+
+    // 1. Check allowed event (AID_SYSTEM) -> returns true, no drop recorded
+    LogEvent allowedEvent(AID_SYSTEM, 0);
+    CreateNoValuesLogEvent(&allowedEvent, 100, 0);
+    EXPECT_TRUE(metricsManager.checkLogCredentials(allowedEvent));
+
+    // 2. Check unauthorized event (AID_NOBODY) -> returns false, records drop for atom 200 in
+    // StatsdStats!
+    LogEvent rejectedEvent1(AID_NOBODY, 0);
+    CreateNoValuesLogEvent(&rejectedEvent1, 200, 0);
+    EXPECT_FALSE(metricsManager.checkLogCredentials(rejectedEvent1));
+
+    auto statsIt = StatsdStats::getInstance().mConfigStats.find(ConfigKey(0, 12345));
+    ASSERT_NE(statsIt, StatsdStats::getInstance().mConfigStats.end());
+    const auto& rejectedStats = statsIt->second->rejected_atom_stats;
+
+    ASSERT_EQ(1, rejectedStats.size());
+    EXPECT_EQ(1, rejectedStats.at(200));
+}
+
+StatsdConfig buildConfigWithTwoDifferentMetrics() {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+
+    AtomMatcher* eventMatcher1 = config.add_atom_matcher();
+    eventMatcher1->set_id(StringToId("SCREEN_IS_ON"));
+    SimpleAtomMatcher* simpleAtomMatcher1 = eventMatcher1->mutable_simple_atom_matcher();
+    simpleAtomMatcher1->set_atom_id(util::SCREEN_STATE_CHANGED);
+
+    AtomMatcher* eventMatcher2 = config.add_atom_matcher();
+    eventMatcher2->set_id(StringToId("PLUGGED_IS_AC"));
+    SimpleAtomMatcher* simpleAtomMatcher2 = eventMatcher2->mutable_simple_atom_matcher();
+    simpleAtomMatcher2->set_atom_id(util::PLUGGED_STATE_CHANGED);
+
+    EventMetric* metric1 = config.add_event_metric();
+    metric1->set_id(1111);
+    metric1->set_what(StringToId("SCREEN_IS_ON"));
+
+    EventMetric* metric2 = config.add_event_metric();
+    metric2->set_id(2222);
+    metric2->set_what(StringToId("PLUGGED_IS_AC"));
+
+    return config;
+}
+
+TEST(MetricsManagerTest, TestGetByteSizeInfo) {
+    sp<UidMap> uidMap = new UidMap();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
+    sp<AlarmMonitor> anomalyAlarmMonitor;
+    sp<AlarmMonitor> periodicAlarmMonitor;
+
+    StatsdConfig config = buildConfigWithTwoDifferentMetrics();
+    config.add_allowed_log_source("AID_SYSTEM");
+
+    auto metricsManager = sp<MetricsManager>::make(
+            kConfigKey, config, timeBaseSec, timeBaseSec, uidMap, pullerManager,
+            anomalyAlarmMonitor, periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
+
+    EXPECT_TRUE(metricsManager->isConfigValid());
+
+    // Initially both should be 0
+    MetricsManager::ByteSizeInfo byteSizeInfo = metricsManager->getByteSizeInfo();
+    EXPECT_EQ(byteSizeInfo.totalBytes, 0);
+    EXPECT_EQ(byteSizeInfo.maxMetricId, 0);
+    EXPECT_EQ(byteSizeInfo.maxMetricBytes, 0);
+
+    // Log event for metric 1 (SCREEN_STATE_CHANGED)
+    LogEvent event1(AID_SYSTEM, 0);
+    CreateNoValuesLogEvent(&event1, util::SCREEN_STATE_CHANGED, 1000);
+    metricsManager->onLogEvent(event1);
+
+    // Now metric 1 should have some size, metric 2 should be 0.
+    byteSizeInfo = metricsManager->getByteSizeInfo();
+    EXPECT_GT(byteSizeInfo.totalBytes, 0);
+    EXPECT_EQ(byteSizeInfo.maxMetricId, 1111);
+    EXPECT_EQ(byteSizeInfo.maxMetricBytes, byteSizeInfo.totalBytes);
+
+    size_t metric1Size = byteSizeInfo.totalBytes;
+
+    // Log event for metric 2 (PLUGGED_STATE_CHANGED)
+    LogEvent event2(AID_SYSTEM, 0);
+    CreateNoValuesLogEvent(&event2, util::PLUGGED_STATE_CHANGED, 2000);
+    metricsManager->onLogEvent(event2);
+
+    // Log another event for metric 2 to make it definitely larger.
+    LogEvent event3(AID_SYSTEM, 0);
+    CreateNoValuesLogEvent(&event3, util::PLUGGED_STATE_CHANGED, 3000);
+    metricsManager->onLogEvent(event3);
+
+    byteSizeInfo = metricsManager->getByteSizeInfo();
+    EXPECT_GT(byteSizeInfo.totalBytes, metric1Size);
+    EXPECT_EQ(byteSizeInfo.maxMetricId, 2222);
+    // metric 2 should be larger than metric 1
+    EXPECT_GT(byteSizeInfo.maxMetricBytes, metric1Size);
+    // totalBytes should be sum of both
+    EXPECT_EQ(byteSizeInfo.totalBytes, metric1Size + byteSizeInfo.maxMetricBytes);
 }
 
 }  // namespace statsd

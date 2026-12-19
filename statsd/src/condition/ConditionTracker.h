@@ -16,9 +16,16 @@
 
 #pragma once
 
-#include <utils/RefBase.h>
+#include <utils/LightRefBase.h>
+#include <utils/StrongPointer.h>
 
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "condition/condition_util.h"
 #include "matchers/AtomMatchingTracker.h"
@@ -32,7 +39,7 @@ namespace statsd {
 
 struct ConditionProtoAndTracker;
 
-class ConditionTracker : public virtual RefBase {
+class ConditionTracker : public LightRefBase<ConditionTracker> {
 public:
     ConditionTracker(int64_t id, const uint64_t protoHash)
         : mConditionId(id),
@@ -41,7 +48,7 @@ public:
           mSliced(false),
           mProtoHash(protoHash) {};
 
-    virtual ~ConditionTracker(){};
+    virtual ~ConditionTracker() {};
 
     // allConditionsMap: a map of predicate ids to conditions from the statsd_config
     // stack: a set to keep track which nodes have been visited on the stack in the recursion.
@@ -84,10 +91,7 @@ public:
             const std::unordered_map<int64_t, ConditionProtoAndTracker>& allConditionsMap,
             int index, const std::vector<sp<ConditionTracker>>& allConditionTrackers,
             const std::unordered_map<int64_t, int>& atomMatchingTrackerMap,
-            const std::unordered_map<int64_t, int>& conditionTrackerMap) {
-        mIndex = index;
-        return;
-    }
+            const std::unordered_map<int64_t, int>& conditionTrackerMap) = 0;
 
     // evaluate current condition given the new event.
     // event: the new log event
@@ -113,28 +117,40 @@ public:
     // [isPartialLink]: true if the link specified by 'conditionParameters' contains all the fields
     //                  in the condition tracker output dimension.
     // [conditionCache]: the cache holding the condition evaluation values.
-    virtual void isConditionMet(
-            const ConditionKey& conditionParameters,
-            const std::vector<sp<ConditionTracker>>& allConditions,
-            const bool isPartialLink,
-            std::vector<ConditionState>& conditionCache) const = 0;
+    virtual void isConditionMet(const ConditionKey& conditionParameters,
+                                const std::vector<sp<ConditionTracker>>& allConditions,
+                                const bool isPartialLink,
+                                std::vector<ConditionState>& conditionCache) const = 0;
+
+    // Query the condition with parameters from an older timestamp.
+    // Note: The timestamp must have been previous stored via a call to
+    // #createTimestampedCondition().
+    virtual void isConditionMet(const ConditionKey& conditionParameters,
+                                const std::vector<sp<ConditionTracker>>& allConditions,
+                                const bool isPartialLink,
+                                std::vector<ConditionState>& conditionCache,
+                                const int64_t timestampNs) const = 0;
 
     // return the list of AtomMatchingTracker index that this ConditionTracker uses.
-    virtual const std::set<int>& getAtomMatchingTrackerIndex() const {
+    virtual std::set<int> getAtomMatchingTrackerIndex() const {
+        std::lock_guard<std::recursive_mutex> lock(mMutex);
         return mTrackerIndex;
     }
 
     virtual void setSliced(bool sliced) {
+        std::lock_guard<std::recursive_mutex> lock(mMutex);
         mSliced = mSliced | sliced;
     }
 
-    inline bool isSliced() const {
+    virtual bool isSliced() const {
+        std::lock_guard<std::recursive_mutex> lock(mMutex);
         return mSliced;
     }
 
-    virtual const std::set<HashableDimensionKey>* getChangedToTrueDimensions(
+    virtual std::optional<std::set<HashableDimensionKey>> getChangedToTrueDimensions(
             const std::vector<sp<ConditionTracker>>& allConditions) const = 0;
-    virtual const std::set<HashableDimensionKey>* getChangedToFalseDimensions(
+
+    virtual std::optional<std::set<HashableDimensionKey>> getChangedToFalseDimensions(
             const std::vector<sp<ConditionTracker>>& allConditions) const = 0;
 
     inline int64_t getConditionId() const {
@@ -145,7 +161,7 @@ public:
         return mProtoHash;
     }
 
-    virtual const std::map<HashableDimensionKey, int>* getSlicedDimensionMap(
+    virtual std::optional<std::map<HashableDimensionKey, int>> getSlicedDimensionMap(
             const std::vector<sp<ConditionTracker>>& allConditions) const = 0;
 
     virtual bool IsChangedDimensionTrackable() const = 0;
@@ -156,11 +172,20 @@ public:
                                        const std::vector<Matcher>& dimensions) const = 0;
 
     // Return the current condition state of the unsliced part of the condition.
-    inline ConditionState getUnSlicedPartConditionState() const  {
+    virtual ConditionState getUnSlicedPartConditionState() const {
+        std::lock_guard<std::recursive_mutex> lock(mMutex);
         return mUnSlicedPartCondition;
     }
 
+    virtual void createTimestampedCondition(const std::vector<sp<ConditionTracker>>& allConditions,
+                                            const int64_t timestampNs) = 0;
+
+    virtual void releaseTimestampedCondition(const std::vector<sp<ConditionTracker>>& allConditions,
+                                             const int64_t timestampNs) = 0;
+
 protected:
+    mutable std::recursive_mutex mMutex;
+
     const int64_t mConditionId;
 
     // the index of this condition in the manager's condition list.

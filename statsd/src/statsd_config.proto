@@ -187,12 +187,28 @@ message StateMap {
   repeated StateGroup group = 1;
 }
 
+message StateAtomMetadata {
+    optional int32 atom_id = 1;
+
+    optional FieldMatcher state_field = 2;
+
+    optional FieldMatcher primary_field = 3;
+
+    optional int32 default_state = 4 [default = -1];
+
+    optional int32 reset_trigger_state = 5 [default = -1];
+
+    optional bool nested = 6 [default = false];
+}
+
 message State {
   optional int64 id = 1;
 
   optional int32 atom_id = 2;
 
   optional StateMap map = 3;
+
+  optional SimpleAtomMatcher atom_matcher = 4;
 }
 
 message MetricConditionLink {
@@ -490,6 +506,10 @@ message ValueMetric {
 
   optional bool drop_bucket_on_max_dimensions_exceeded = 28 [default = false];
 
+  // The pull interval for the metric. Only valid for pulled, non-diffed metrics.
+  // If set, it must be an even divisor of the bucket size.
+  optional TimeUnit pull_interval = 29;
+
   reserved 100;
   reserved 101;
 }
@@ -522,6 +542,91 @@ message KllMetric {
   optional int32 max_dimensions_per_bucket = 13;
 
   optional FieldMatcher uid_fields = 14;
+
+  reserved 100;
+  reserved 101;
+}
+
+message JourneyEventLink {
+  // Single FieldMatcher tree containing all mapped fields inside this event.
+  optional FieldMatcher fields_in_event = 1;
+
+  // Single FieldMatcher tree containing the target fields inside the Start event's join_key.
+  optional FieldMatcher fields_in_start = 2;
+}
+
+message JourneyStartEvent {
+  optional int64 matcher_id = 1;
+
+  // Defines the fields in the start event that make up the session's join key.
+  optional FieldMatcher join_key = 2;
+
+  // If set, event will be written to the report.
+  // If output_filter.include_all=true or fields/omit_fields is specified,
+  // event is DETAILED (includes atom payload).
+  // If set as an empty FieldFilter (include_all=false, no fields), event is
+  // LIGHTWEIGHT (event metadata only: timestamp, role).
+  // If unset, event is SILENT (not written to report).
+  optional FieldFilter output_filter = 3;
+
+  optional FieldMatcher uid_fields = 4;
+}
+
+message JourneyLinkedEvent {
+  optional int64 matcher_id = 1;
+
+  // Explicitly maps fields in this event back to fields in the Start event.
+  optional JourneyEventLink link = 2;
+
+  optional FieldFilter output_filter = 3;
+
+  optional FieldMatcher uid_fields = 4;
+}
+
+// Represents a group of alternative events.
+// The group is considered satisfied if ANY of the events in the group occur.
+message OrJourneyEventGroup {
+  repeated JourneyLinkedEvent events = 1;
+}
+
+// JourneyMetric tracks Critical User Journeys (CUJs) by stitching together
+// a Start event, an End event, and optional Intermediary events that occur
+// in between. Events are mapped back to the Start event schema via links.
+message JourneyMetric {
+  optional int64 id = 1;
+
+  optional JourneyStartEvent start = 2;
+  optional JourneyLinkedEvent end = 3;
+
+  repeated JourneyLinkedEvent intermediary = 4;
+
+  // If not set, defaults to 10 minutes (600000 ms).
+  optional int64 time_out_ms = 5;
+
+  // If not set, defaults to 800.
+  optional int32 max_active_journeys = 6;
+
+  // ALL groups specified here must be satisfied (AND relation).
+  // To make a single event strictly required (without alternatives), configure it as a group
+  // containing only that event.
+  // The number of required groups cannot exceed 64.
+  repeated OrJourneyEventGroup and_required_groups = 7;
+
+  // A list of events that must NOT occur for the journey to be considered successful.
+  // If any of these events occur before the journey ends, the journey is terminated
+  // immediately and marked as INVALID_CONTAINING_EXCLUDED.
+  repeated JourneyLinkedEvent excluded_events = 8;
+
+  enum MultipleEventBounds {
+    LAST_START_TO_FIRST_END = 1;
+    FIRST_START_TO_FIRST_END = 2;
+  }
+  optional MultipleEventBounds event_bounds = 9 [default = LAST_START_TO_FIRST_END];
+
+  // Maximum number of event occurrences recorded per journey session.
+  // If not set, defaults to 100.
+  // Clamped between 2 and 1000.
+  optional int32 max_events_per_journey = 10;
 
   reserved 100;
   reserved 101;
@@ -581,10 +686,21 @@ message PerfettoDetails {
 message UprobestatsDetails {
   // The |config| field is a proto-encoded message of type
   // uprobestats.protos.UprobestatsConfig defined in
-  // //packages/modules/UprobeStats/src/config.proto. On device,
-  // statsd doesn't need to deserialize the message as it's just
-  // passed binary-encoded to the Uprobestats API.
-  optional bytes config = 1;
+  // packages/modules/UprobeStats/src/config.proto. On device,
+  // statsd deserializes this as UprobestatsConfigLite to
+  // attach relevant metadata and avoid parsing the other fields
+  // The remaining fields are passed through to the Uprobestats API.
+  optional UprobestatsConfigLite config = 1;
+}
+
+message UprobestatsConfigLite {
+  // Contains StatsdUprobeMetadata, which must be kept in sync with the uprobe side.
+  // All other fields are intentionally omitted.
+  optional StatsdUprobeMetadata statsd_metadata = 2;
+}
+
+message StatsdUprobeMetadata {
+  optional int64 subscription_id = 1;
 }
 
 message BroadcastSubscriberDetails {
@@ -659,6 +775,8 @@ message StatsdConfig {
 
   repeated KllMetric kll_metric = 25;
 
+  repeated JourneyMetric journey_metric = 32;
+
   repeated AtomMatcher atom_matcher = 7;
 
   repeated Predicate predicate = 8;
@@ -692,6 +810,8 @@ message StatsdConfig {
   optional bool persist_locally = 20 [default = false];
 
   repeated State state = 21;
+
+  repeated StateAtomMetadata scoped_state_atom = 31;
 
   repeated string default_pull_packages = 22;
 

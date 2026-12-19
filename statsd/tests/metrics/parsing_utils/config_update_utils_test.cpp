@@ -14,6 +14,8 @@
 
 #include "src/metrics/parsing_utils/config_update_utils.h"
 
+#include <com_android_os_statsd_flags.h>
+#include <flag_macros.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <private/android_filesystem_config.h>
@@ -29,9 +31,11 @@
 #include "src/metrics/CountMetricProducer.h"
 #include "src/metrics/DurationMetricProducer.h"
 #include "src/metrics/GaugeMetricProducer.h"
+#include "src/metrics/JourneyMetricProducer.h"
 #include "src/metrics/KllMetricProducer.h"
 #include "src/metrics/NumericValueMetricProducer.h"
 #include "src/metrics/parsing_utils/metrics_manager_util.h"
+#include "src/state/StateManager.h"
 #include "src/statsd_config.pb.h"
 #include "tests/metrics/parsing_utils/parsing_test_utils.h"
 #include "tests/statsd_test_util.h"
@@ -62,12 +66,15 @@ const ConfigKey key(123, configId);
 const int64_t timeBaseNs = 1000 * NS_PER_SEC;
 
 sp<UidMap> uidMap = new UidMap();
-sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+sp<StatsPullerManager> pullerManager = new StatsPullerManager(asyncTaskQueue);
 sp<AlarmMonitor> anomalyAlarmMonitor;
 sp<AlarmMonitor> periodicAlarmMonitor = new AlarmMonitor(
         /*minDiffToUpdateRegisteredAlarmTimeSec=*/0,
         [](const shared_ptr<IStatsCompanionService>&, int64_t) {},
         [](const shared_ptr<IStatsCompanionService>&) {});
+sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
 sp<ConfigMetadataProvider> configMetadataProvider;
 unordered_map<int, vector<int>> allTagIdsToMatchersMap;
 vector<sp<AtomMatchingTracker>> oldAtomMatchingTrackers;
@@ -86,19 +93,20 @@ unordered_map<int, vector<int>> tmpActivationAtomTrackerToMetricMap;
 unordered_map<int, vector<int>> tmpDeactivationAtomTrackerToMetricMap;
 vector<int> metricsWithActivation;
 map<int64_t, uint64_t> oldStateHashes;
+unordered_map<int64_t, SlicedStateInfo> stateIdToInfoMap;
 set<int64_t> noReportMetricIds;
 unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
 
 bool initConfig(const StatsdConfig& config) {
     invalidEntities = initStatsdConfig(
             key, config, uidMap, pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor,
-            timeBaseNs, timeBaseNs, configMetadataProvider, allTagIdsToMatchersMap,
-            oldAtomMatchingTrackers, oldAtomMatchingTrackerMap, oldConditionTrackers,
-            oldConditionTrackerMap, oldMetricProducers, oldMetricProducerMap, oldAnomalyTrackers,
-            oldAlarmTrackers, tmpConditionToMetricMap, tmpTrackerToMetricMap,
-            tmpTrackerToConditionMap, tmpActivationAtomTrackerToMetricMap,
-            tmpDeactivationAtomTrackerToMetricMap, oldAlertTrackerMap, metricsWithActivation,
-            oldStateHashes, noReportMetricIds);
+            globalStateManager, /*scopedStateManager=*/nullptr, timeBaseNs, timeBaseNs,
+            configMetadataProvider, allTagIdsToMatchersMap, oldAtomMatchingTrackers,
+            oldAtomMatchingTrackerMap, oldConditionTrackers, oldConditionTrackerMap,
+            oldMetricProducers, oldMetricProducerMap, oldAnomalyTrackers, oldAlarmTrackers,
+            tmpConditionToMetricMap, tmpTrackerToMetricMap, tmpTrackerToConditionMap,
+            tmpActivationAtomTrackerToMetricMap, tmpDeactivationAtomTrackerToMetricMap,
+            oldAlertTrackerMap, metricsWithActivation, oldStateHashes, noReportMetricIds);
     return invalidEntities.empty();
 }
 
@@ -122,8 +130,9 @@ public:
         oldAlertTrackerMap.clear();
         metricsWithActivation.clear();
         oldStateHashes.clear();
+        stateIdToInfoMap.clear();
         noReportMetricIds.clear();
-        StateManager::getInstance().clear();
+        globalStateManager = sp<StateManager>::make(asyncTaskQueue);
     }
 };
 
@@ -976,26 +985,84 @@ TEST_F(ConfigUpdateTest, TestUpdateStates) {
     *newConfig.add_state() = state1;
     *newConfig.add_state() = state2;
 
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> newStateIdToInfoMap;
     map<int64_t, uint64_t> newStateProtoHashes;
     set<int64_t> replacedStates;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    EXPECT_TRUE(updateStates(newConfig, oldStateHashes, stateAtomIdMap, allStateGroupMaps,
+    EXPECT_TRUE(updateStates(key, newConfig, nullptr, oldStateHashes,
+                             sp<StateManager>::make(asyncTaskQueue),
+                             /*scopedStateManager=*/nullptr, newStateIdToInfoMap,
                              newStateProtoHashes, replacedStates, invalidEntities));
     EXPECT_THAT(replacedStates, ContainerEq(set({state1Id, state3Id})));
 
-    unordered_map<int64_t, int> expectedStateAtomIdMap = {
-            {state1Id, util::SCREEN_STATE_CHANGED},
-            {state2Id, util::UID_PROCESS_STATE_CHANGED},
-            {state3Id, util::SCREEN_STATE_CHANGED}};
-    EXPECT_THAT(stateAtomIdMap, ContainerEq(expectedStateAtomIdMap));
+    ASSERT_EQ(newStateIdToInfoMap.size(), 3);
+    EXPECT_EQ(newStateIdToInfoMap.at(state1Id).atomId, util::SCREEN_STATE_CHANGED);
+    EXPECT_EQ(newStateIdToInfoMap.at(state2Id).atomId, util::UID_PROCESS_STATE_CHANGED);
+    EXPECT_EQ(newStateIdToInfoMap.at(state3Id).atomId, util::SCREEN_STATE_CHANGED);
 
-    unordered_map<int64_t, unordered_map<int, int64_t>> expectedStateGroupMaps = {
-            {state1Id,
-             {{android::view::DisplayStateEnum::DISPLAY_STATE_OFF, screenOffId},
-              {android::view::DisplayStateEnum::DISPLAY_STATE_ON, screenOnId}}}};
-    EXPECT_THAT(allStateGroupMaps, ContainerEq(expectedStateGroupMaps));
+    unordered_map<int, int64_t> expectedState1GroupMap = {
+            {android::view::DisplayStateEnum::DISPLAY_STATE_OFF, screenOffId},
+            {android::view::DisplayStateEnum::DISPLAY_STATE_ON, screenOnId}};
+    EXPECT_THAT(newStateIdToInfoMap.at(state1Id).groupMap, ContainerEq(expectedState1GroupMap));
+}
+
+TEST_F(ConfigUpdateTest, TestUpdateStates_ScopednessSwitch) {
+    StatsdConfig config;
+    State state1 = CreateScreenState();
+    int64_t state1Id = state1.id();
+    int32_t state1AtomId = state1.atom_id();
+    *config.add_state() = state1;
+
+    State state2 = CreateUidProcessState();
+    int64_t state2Id = state2.id();
+    int32_t state2AtomId = state2.atom_id();
+    *config.add_state() = state2;
+
+    State state3 = CreateOverlayState();
+    int64_t state3Id = state3.id();
+    int32_t state3AtomId = state3.atom_id();
+    *config.add_state() = state3;
+
+    // Initially:
+    // state 1: Global
+    // state 2: Scoped
+    // state 3: Global
+    config.add_scoped_state_atom()->set_atom_id(state2AtomId);
+
+    // Populate oldStateHashes and other state-related maps
+    unordered_map<int64_t, SlicedStateInfo> stateIdToInfoMap;
+    map<int64_t, uint64_t> stateProtoHashes;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    sp<StateManager> oldScopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+    oldScopedStateManager->addStateTracker(state2AtomId);
+
+    EXPECT_TRUE(initStates(key, config, nullptr, globalStateManager, oldScopedStateManager,
+                           stateIdToInfoMap, stateProtoHashes, invalidEntities));
+    oldStateHashes = stateProtoHashes;
+
+    // Config update:
+    // state 1: Global -> Scoped
+    // state 2: Scoped -> Global
+    // state 3: Global -> Global
+    StatsdConfig newConfig;
+    *newConfig.add_state() = state1;
+    *newConfig.add_state() = state2;
+    *newConfig.add_state() = state3;
+    newConfig.add_scoped_state_atom()->set_atom_id(state1AtomId);
+
+    stateIdToInfoMap.clear();
+    map<int64_t, uint64_t> newStateProtoHashes;
+
+    set<int64_t> replacedStates;
+    invalidEntities.clear();
+    EXPECT_TRUE(updateStates(key, newConfig, nullptr, oldStateHashes,
+                             sp<StateManager>::make(asyncTaskQueue), oldScopedStateManager,
+                             stateIdToInfoMap, newStateProtoHashes, replacedStates,
+                             invalidEntities));
+
+    // state1 and state2 changed scopedness, so they should be replaced.
+    // state3 did not change scopedness, so it should be preserved.
+    EXPECT_THAT(replacedStates, UnorderedElementsAre(state1Id, state2Id));
 }
 
 TEST_F(ConfigUpdateTest, TestEventMetricPreserve) {
@@ -1983,16 +2050,17 @@ TEST_F(ConfigUpdateTest, TestUpdateEventMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    EXPECT_TRUE(updateMetrics(key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
-                              new StatsPullerManager(), oldAtomMatchingTrackerMap,
-                              newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
-                              newConditionTrackerMap, replacedConditions, newConditionTrackers,
-                              conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-                              /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
-                              provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
-                              conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
-                              activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-                              metricsWithActivation, replacedMetrics, invalidEntities));
+    EXPECT_TRUE(updateMetrics(
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            /*stateIdToInfoMap=*/{}, /*replacedStates=*/{}, oldMetricProducerMap,
+            oldMetricProducers, provider, allConditionsMap, newMetricProducerMap,
+            newMetricProducers, conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {event1Id, event1Index}, {event2Id, event2Index}, {event3Id, event3Index},
@@ -2147,11 +2215,11 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetrics) {
     oldMetricProducers[0]->onConditionChanged(true, /*timestamp=*/0);
     EXPECT_EQ(oldMetricProducers[0]->mCondition, ConditionState::kTrue);
 
-    EXPECT_EQ(StateManager::getInstance().getStateTrackersCount(), 1);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 1);
     // Tell the StateManager that the screen is on.
     unique_ptr<LogEvent> event =
             CreateScreenStateChangedEvent(0, android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*event);
+    globalStateManager->onLogEvent(*event);
 
     // New count metric. Should have an initial condition of true since it depends on predicate1.
     CountMetric count6 = createCountMetric("EVENT6", matcher2Id, predicate1Id, {state1Id});
@@ -2199,13 +2267,13 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetrics) {
     *newConfig.add_state() = state1;
     *newConfig.add_state() = state2;
 
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> stateIdToInfoMap;
     map<int64_t, uint64_t> stateProtoHashes;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
-    EXPECT_EQ(stateAtomIdMap[state2Id], util::BATTERY_SAVER_MODE_STATE_CHANGED);
+    EXPECT_TRUE(initStates(key, newConfig, nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
+    EXPECT_EQ(stateIdToInfoMap[state2Id].atomId, util::BATTERY_SAVER_MODE_STATE_CHANGED);
 
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
 
@@ -2221,14 +2289,16 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, /*replacedConditions=*/{},
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap,
+            /*replacedConditions=*/{}, newConditionTrackers, conditionCache, stateIdToInfoMap,
+            replacedStates, oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
             newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
             noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {count1Id, count1Index}, {count2Id, count2Index}, {count3Id, count3Index},
@@ -2275,32 +2345,32 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetrics) {
     EXPECT_EQ(newMetricProducers[count1Index]->getMetricId(), count1Id);
     EXPECT_EQ(newMetricProducers[count1Index]->mConditionTrackerIndex, predicate1Index);
     EXPECT_EQ(newMetricProducers[count1Index]->mCondition, ConditionState::kTrue);
-    EXPECT_THAT(newMetricProducers[count1Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::SCREEN_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count1Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::SCREEN_STATE_CHANGED, _)));
     EXPECT_EQ(newMetricProducers[count2Index]->getMetricId(), count2Id);
     EXPECT_EQ(newMetricProducers[count2Index]->mConditionTrackerIndex, -1);
     EXPECT_EQ(newMetricProducers[count2Index]->mCondition, ConditionState::kTrue);
-    EXPECT_TRUE(newMetricProducers[count2Index]->getSlicedStateAtoms().empty());
+    EXPECT_TRUE(newMetricProducers[count2Index]->mStateInfoMap.empty());
     EXPECT_EQ(newMetricProducers[count3Index]->getMetricId(), count3Id);
     EXPECT_EQ(newMetricProducers[count3Index]->mConditionTrackerIndex, -1);
     EXPECT_EQ(newMetricProducers[count3Index]->mCondition, ConditionState::kTrue);
-    EXPECT_TRUE(newMetricProducers[count3Index]->getSlicedStateAtoms().empty());
+    EXPECT_TRUE(newMetricProducers[count3Index]->mStateInfoMap.empty());
     EXPECT_EQ(newMetricProducers[count4Index]->getMetricId(), count4Id);
     EXPECT_EQ(newMetricProducers[count4Index]->mConditionTrackerIndex, -1);
     EXPECT_EQ(newMetricProducers[count4Index]->mCondition, ConditionState::kTrue);
-    EXPECT_THAT(newMetricProducers[count4Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count4Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::BATTERY_SAVER_MODE_STATE_CHANGED, _)));
     EXPECT_EQ(newMetricProducers[count6Index]->getMetricId(), count6Id);
     EXPECT_EQ(newMetricProducers[count6Index]->mConditionTrackerIndex, predicate1Index);
     EXPECT_EQ(newMetricProducers[count6Index]->mCondition, ConditionState::kTrue);
-    EXPECT_THAT(newMetricProducers[count6Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::SCREEN_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count6Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::SCREEN_STATE_CHANGED, _)));
 
     oldMetricProducers.clear();
     // Ensure that the screen state StateTracker did not get deleted and replaced.
-    EXPECT_EQ(StateManager::getInstance().getStateTrackersCount(), 2);
-    FieldValue screenState = StateManager::getInstance().getStateValue(util::SCREEN_STATE_CHANGED,
-                                                                       DEFAULT_DIMENSION_KEY);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 2);
+    FieldValue screenState =
+            globalStateManager->getStateValue(util::SCREEN_STATE_CHANGED, DEFAULT_DIMENSION_KEY);
     EXPECT_EQ(screenState.mValue.get<int32_t>(), android::view::DisplayStateEnum::DISPLAY_STATE_ON);
 }
 
@@ -2434,16 +2504,18 @@ TEST_F(ConfigUpdateTest, TestUpdateGaugeMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, /*replacedConditions=*/{},
-            newConditionTrackers, conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+    EXPECT_TRUE(updateMetrics(key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+                              new StatsPullerManager(asyncTaskQueue), globalStateManager,
+                              sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+                              newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+                              newConditionTrackerMap,
+                              /*replacedConditions=*/{}, newConditionTrackers, conditionCache,
+                              /*stateIdToInfoMap=*/{}, /*replacedStates=*/{}, oldMetricProducerMap,
+                              oldMetricProducers, provider, allConditionsMap, newMetricProducerMap,
+                              newMetricProducers, conditionToMetricMap, trackerToMetricMap,
+                              noReportMetricIds, activationAtomTrackerToMetricMap,
+                              deactivationAtomTrackerToMetricMap, metricsWithActivation,
+                              replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {gauge1Id, gauge1Index}, {gauge2Id, gauge2Index}, {gauge3Id, gauge3Index},
@@ -2748,11 +2820,12 @@ TEST_F(ConfigUpdateTest, TestUpdateDurationMetrics) {
     }
     *newConfig.add_state() = state1;
     *newConfig.add_state() = state2;
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> stateIdToInfoMap;
     map<int64_t, uint64_t> stateProtoHashes;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
+
+    EXPECT_TRUE(initStates(key, newConfig, nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
 
     // Output data structures to validate.
     unordered_map<int64_t, int> newMetricProducerMap;
@@ -2766,14 +2839,16 @@ TEST_F(ConfigUpdateTest, TestUpdateDurationMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap,
+            /*replacedMatchers=*/{}, newAtomMatchingTrackers, newConditionTrackerMap,
+            replacedConditions, newConditionTrackers, conditionCache, stateIdToInfoMap,
+            replacedStates, oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
             newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
             noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {duration1Id, duration1Index}, {duration2Id, duration2Index},
@@ -2870,7 +2945,8 @@ TEST_F(ConfigUpdateTest, TestUpdateDurationMetrics) {
             static_cast<DurationMetricProducer*>(newMetricProducers[duration6Index].get());
     EXPECT_EQ(durationProducer6->getMetricId(), duration6Id);
     EXPECT_EQ(durationProducer6->mConditionTrackerIndex, predicate5Index);
-    // TODO(b/167491517): should this be unknown since the condition is sliced?
+    // The overall condition is asserted as true here as an implementation detail,
+    // though it is not used because the condition is sliced. See b/167491517 for context.
     EXPECT_EQ(durationProducer6->mCondition, ConditionState::kTrue);
     EXPECT_EQ(durationProducer6->mStartIndex, matcher6Index);
     EXPECT_EQ(durationProducer6->mStopIndex, matcher5Index);
@@ -3016,12 +3092,12 @@ TEST_F(ConfigUpdateTest, TestUpdateValueMetrics) {
     *newConfig.add_state() = state1;
     *newConfig.add_state() = state2;
 
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> stateIdToInfoMap;
     map<int64_t, uint64_t> stateProtoHashes;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
+    EXPECT_TRUE(initStates(key, newConfig, nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
 
     // Output data structures to validate.
     unordered_map<int64_t, int> newMetricProducerMap;
@@ -3036,14 +3112,16 @@ TEST_F(ConfigUpdateTest, TestUpdateValueMetrics) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap,
+            /*replacedMatchers=*/{}, newAtomMatchingTrackers, newConditionTrackerMap,
+            replacedConditions, newConditionTrackers, conditionCache, stateIdToInfoMap,
+            replacedStates, oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
             newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
             noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {value1Id, value1Index}, {value2Id, value2Index}, {value3Id, value3Index},
@@ -3254,15 +3332,17 @@ TEST_F(ConfigUpdateTest, TestUpdateKllMetrics) {
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap,
+            /*replacedMatchers=*/{}, newAtomMatchingTrackers, newConditionTrackerMap,
+            replacedConditions, newConditionTrackers, conditionCache, /*stateIdToInfoMap=*/{},
             /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
             allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
             trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
             deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {kll1Id, kll1Index}, {kll2Id, kll2Index}, {kll3Id, kll3Index},
@@ -3342,7 +3422,9 @@ TEST_F(ConfigUpdateTest, TestUpdateKllMetrics) {
     oldMetricProducers.clear();
 }
 
-TEST_F(ConfigUpdateTest, TestUpdateMetricActivations) {
+TEST_F_WITH_FLAGS(ConfigUpdateTest, TestUpdateMetricActivations,
+                  REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                      async_pulls))) {
     StatsdConfig config;
     // Add atom matchers
     AtomMatcher matcher1 = CreateScreenTurnedOnAtomMatcher();
@@ -3391,8 +3473,20 @@ TEST_F(ConfigUpdateTest, TestUpdateMetricActivations) {
     // Activate some of the event activations.
     ASSERT_EQ(oldMetricProducers[0]->getMetricId(), event1Id);
     int64_t matcher2StartNs = 12345;
+    android::os::statsd::PrepareAsyncParams params;
+    params.params = android::os::statsd::ActivateParams{
+            .isActive = !oldMetricProducers[0]->isActive(),
+            .activationTrackerIndex = oldAtomMatchingTrackerMap[matcher2Id]};
+    params.elapsedTimestampNs = matcher2StartNs;
+    oldMetricProducers[0]->prepareForAsyncEvent(params);
     oldMetricProducers[0]->activate(oldAtomMatchingTrackerMap[matcher2Id], matcher2StartNs);
     int64_t matcher3StartNs = 23456;
+    params = {};
+    params.params = android::os::statsd::ActivateParams{
+            .isActive = !oldMetricProducers[0]->isActive(),
+            .activationTrackerIndex = oldAtomMatchingTrackerMap[matcher3Id]};
+    params.elapsedTimestampNs = matcher3StartNs;
+    oldMetricProducers[0]->prepareForAsyncEvent(params);
     oldMetricProducers[0]->activate(oldAtomMatchingTrackerMap[matcher3Id], matcher3StartNs);
     EXPECT_TRUE(oldMetricProducers[0]->isActive());
 
@@ -3428,16 +3522,17 @@ TEST_F(ConfigUpdateTest, TestUpdateMetricActivations) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
-    EXPECT_TRUE(updateMetrics(key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
-                              new StatsPullerManager(), oldAtomMatchingTrackerMap,
-                              newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
-                              newConditionTrackerMap, replacedConditions, newConditionTrackers,
-                              conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-                              /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
-                              provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
-                              conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
-                              activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-                              metricsWithActivation, replacedMetrics, invalidEntities));
+    EXPECT_TRUE(updateMetrics(
+            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            /*stateIdToInfoMap=*/{}, /*replacedStates=*/{}, oldMetricProducerMap,
+            oldMetricProducers, provider, allConditionsMap, newMetricProducerMap,
+            newMetricProducers, conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     // Verify event activation/deactivation maps.
     ASSERT_EQ(activationAtomTrackerToMetricMap.size(), 3);
@@ -3453,25 +3548,28 @@ TEST_F(ConfigUpdateTest, TestUpdateMetricActivations) {
     // Verify mEventActivation and mEventDeactivation map of the producer.
     sp<MetricProducer> producer = newMetricProducers[0];
     EXPECT_TRUE(producer->isActive());
-    ASSERT_EQ(producer->mEventActivationMap.size(), 3);
-    shared_ptr<Activation> matcher2Activation = producer->mEventActivationMap[matcher2Index];
+    ASSERT_EQ(producer->mInternalActivationState.eventActivationMap.size(), 3);
+    shared_ptr<Activation> matcher2Activation =
+            producer->mInternalActivationState.eventActivationMap[matcher2Index];
     EXPECT_EQ(matcher2Activation->ttl_ns, matcher2TtlSec * NS_PER_SEC);
     EXPECT_EQ(matcher2Activation->activationType, ACTIVATE_IMMEDIATELY);
     EXPECT_EQ(matcher2Activation->state, kActive);
     EXPECT_EQ(matcher2Activation->start_ns, matcher2StartNs);
-    shared_ptr<Activation> matcher3Activation = producer->mEventActivationMap[matcher3Index];
+    shared_ptr<Activation> matcher3Activation =
+            producer->mInternalActivationState.eventActivationMap[matcher3Index];
     EXPECT_EQ(matcher3Activation->ttl_ns, matcher3TtlSec * NS_PER_SEC);
     EXPECT_EQ(matcher3Activation->activationType, ACTIVATE_ON_BOOT);
     EXPECT_EQ(matcher3Activation->state, kActiveOnBoot);
-    shared_ptr<Activation> matcher4Activation = producer->mEventActivationMap[matcher4Index];
+    shared_ptr<Activation> matcher4Activation =
+            producer->mInternalActivationState.eventActivationMap[matcher4Index];
     EXPECT_EQ(matcher4Activation->ttl_ns, matcher4TtlSec * NS_PER_SEC);
     EXPECT_EQ(matcher4Activation->activationType, ACTIVATE_IMMEDIATELY);
     EXPECT_EQ(matcher4Activation->state, kNotActive);
 
-    ASSERT_EQ(producer->mEventDeactivationMap.size(), 2);
-    EXPECT_THAT(producer->mEventDeactivationMap[matcher1Index],
+    ASSERT_EQ(producer->mInternalActivationState.eventDeactivationMap.size(), 2);
+    EXPECT_THAT(producer->mInternalActivationState.eventDeactivationMap[matcher1Index],
                 UnorderedElementsAre(matcher2Activation, matcher3Activation));
-    EXPECT_THAT(producer->mEventDeactivationMap[matcher2Index],
+    EXPECT_THAT(producer->mInternalActivationState.eventDeactivationMap[matcher2Index],
                 UnorderedElementsAre(matcher4Activation));
 }
 
@@ -3593,15 +3691,16 @@ TEST_F(ConfigUpdateTest, TestUpdateMetricsMultipleTypes) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, /*replacedConditions=*/{},
-            newConditionTrackers, conditionCache, /*stateAtomIdMap*/ {}, /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, /*replacedConditions=*/{}, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
+            provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
+            conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {countMetricId, countMetricIndex}, {durationMetricId, durationMetricIndex},
@@ -3828,16 +3927,15 @@ TEST_F(ConfigUpdateTest, TestUpdateAlerts) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     EXPECT_TRUE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, currentTimeNs, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, oldAtomMatchingTrackerMap, /*replacedMatchers*/ {},
-            oldAtomMatchingTrackers, oldConditionTrackerMap, /*replacedConditions=*/{},
-            oldConditionTrackers, {ConditionState::kUnknown}, /*stateAtomIdMap*/ {},
-            /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, config, /*timeBaseNs=*/123, currentTimeNs, new StatsPullerManager(asyncTaskQueue),
+            globalStateManager, sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            oldAtomMatchingTrackerMap, /*replacedMatchers*/ {}, oldAtomMatchingTrackers,
+            oldConditionTrackerMap, /*replacedConditions=*/{}, oldConditionTrackers,
+            {ConditionState::kUnknown}, stateIdToInfoMap, /*replacedStates=*/{},
+            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
+            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
+            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     EXPECT_EQ(replacedMetrics, set<int64_t>({countMetricId}));
 
@@ -4021,14 +4119,16 @@ TEST_F(ConfigUpdateTest, TestMetricHasMultipleActivations) {
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_FALSE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
     EXPECT_EQ(invalidEntities[(InvalidEntityKey{metricId, INVALID_ENTITY_TYPE_METRIC})],
               InvalidConfigReason(INVALID_CONFIG_REASON_METRIC_HAS_MULTIPLE_ACTIVATIONS, metricId));
 }
@@ -4061,14 +4161,16 @@ TEST_F(ConfigUpdateTest, TestNoReportMetricNotFound) {
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_FALSE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
     EXPECT_EQ(invalidEntities[(InvalidEntityKey{metricId, INVALID_ENTITY_TYPE_METRIC})],
               InvalidConfigReason(INVALID_CONFIG_REASON_NO_REPORT_METRIC_NOT_FOUND, metricId));
 }
@@ -4085,44 +4187,20 @@ TEST_F(ConfigUpdateTest, TestMetricSlicedStateAtomAllowedFromAnyUid) {
 
     config.add_whitelisted_atom_ids(util::SCREEN_STATE_CHANGED);
 
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
-    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
-    unordered_map<int64_t, int> newConditionTrackerMap;
-    unordered_map<int64_t, int> newMetricProducerMap;
     unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int, vector<int>> conditionToMetricMap;
-    unordered_map<int, vector<int>> trackerToMetricMap;
-    unordered_map<int, vector<int>> activationAtomTrackerToMetricMap;
-    unordered_map<int, vector<int>> deactivationAtomTrackerToMetricMap;
-    set<int64_t> noReportMetricIds;
-    vector<int> metricsWithActivation;
-    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
-    vector<sp<ConditionTracker>> newConditionTrackers;
-    vector<sp<MetricProducer>> newMetricProducers;
-    vector<ConditionState> conditionCache;
-    set<int64_t> replacedMetrics;
-    set<int64_t> replacedMatchers;
-    set<int64_t> replacedConditions;
+    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    map<int64_t, uint64_t> newStateProtoHashes;
     set<int64_t> replacedStates;
-    sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-
-    newAtomMatchingTrackerMap[StringToId("ScreenTurnedOn")] = 0;
-    stateAtomIdMap[StringToId("ScreenState")] = util::SCREEN_STATE_CHANGED;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-    unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
-    EXPECT_FALSE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
-    EXPECT_EQ(
-            invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
-            InvalidConfigReason(INVALID_CONFIG_REASON_METRIC_SLICED_STATE_ATOM_ALLOWED_FROM_ANY_UID,
-                                metric->id()));
+    EXPECT_FALSE(updateStates(key, config, nullptr, oldStateHashes, globalStateManager,
+                              /*scopedStateManager=*/nullptr, stateIdToInfoMap, newStateProtoHashes,
+                              replacedStates, invalidEntities));
+
+    EXPECT_EQ(invalidEntities[(
+                      InvalidEntityKey{util::SCREEN_STATE_CHANGED, INVALID_ENTITY_TYPE_STATE})],
+              createInvalidConfigReasonWithState(
+                      INVALID_CONFIG_REASON_STATE_GLOBAL_ATOM_ALLOWED_FROM_ANY_UID,
+                      StringToId("ScreenState"), util::SCREEN_STATE_CHANGED));
 }
 
 TEST_F(ConfigUpdateTest, TestMatcherDuplicate) {
@@ -4203,14 +4281,16 @@ TEST_F(ConfigUpdateTest, TestUpdateConfigNonEventMetricHasRestrictedDelegate) {
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
 
     EXPECT_FALSE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
     EXPECT_EQ(invalidEntities[(InvalidEntityKey{key.GetId(), INVALID_ENTITY_TYPE_CONFIG})],
               InvalidConfigReason(INVALID_CONFIG_REASON_RESTRICTED_METRIC_NOT_SUPPORTED));
 }
@@ -4598,7 +4678,6 @@ TEST_F(ConfigUpdateTest, TestUpdateConfigConditionDependentMatcherNotValid) {
     vector<ConditionState> conditionCache;
     set<int64_t> replacedConditions;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
-
     invalidEntities[InvalidEntityKey{matcher2Id, INVALID_ENTITY_TYPE_MATCHER}] =
             createInvalidConfigReasonWithMatcher(INVALID_CONFIG_REASON_MATCHER_SERIALIZATION_FAILED,
                                                  matcher2Id);
@@ -4778,16 +4857,17 @@ TEST_F(ConfigUpdateTest, TestUpdateEventMetricHasInvalidMetrics) {
     vector<int> metricsWithActivation;
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-    EXPECT_FALSE(updateMetrics(key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
-                               new StatsPullerManager(), oldAtomMatchingTrackerMap,
-                               newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
-                               newConditionTrackerMap, replacedConditions, newConditionTrackers,
-                               conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-                               /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
-                               provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
-                               conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
-                               activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-                               metricsWithActivation, replacedMetrics, invalidEntities));
+    EXPECT_FALSE(updateMetrics(
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            /*stateIdToInfoMap=*/{}, /*replacedStates=*/{}, oldMetricProducerMap,
+            oldMetricProducers, provider, allConditionsMap, newMetricProducerMap,
+            newMetricProducers, conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {event1Id, event1Index},
@@ -4914,11 +4994,11 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetricsHasInvalidMetrics) {
     oldMetricProducers[0]->onConditionChanged(true, /*timestamp=*/0);
     EXPECT_EQ(oldMetricProducers[0]->mCondition, ConditionState::kTrue);
 
-    EXPECT_EQ(StateManager::getInstance().getStateTrackersCount(), 1);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 1);
     // Tell the StateManager that the screen is on.
     unique_ptr<LogEvent> event =
             CreateScreenStateChangedEvent(0, android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*event);
+    globalStateManager->onLogEvent(*event);
 
     // New count metric. Should have an initial condition of true since it depends on predicate1.
     CountMetric count6 = createCountMetric("EVENT6", matcher2Id, predicate1Id, {state1Id});
@@ -4980,8 +5060,9 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetricsHasInvalidMetrics) {
     unordered_map<int64_t, int> stateAtomIdMap;
     unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
     map<int64_t, uint64_t> stateProtoHashes;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
+    EXPECT_TRUE(initStates(key, newConfig, nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
 
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
 
@@ -4998,14 +5079,16 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetricsHasInvalidMetrics) {
     set<int64_t> replacedStates;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     EXPECT_FALSE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, /*replacedConditions=*/{},
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, /*replacedConditions=*/{}, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {count1Id, count1Index},
@@ -5047,23 +5130,23 @@ TEST_F(ConfigUpdateTest, TestUpdateCountMetricsHasInvalidMetrics) {
     EXPECT_EQ(newMetricProducers[count1Index]->getMetricId(), count1Id);
     EXPECT_EQ(newMetricProducers[count1Index]->mConditionTrackerIndex, predicate1Index);
     EXPECT_EQ(newMetricProducers[count1Index]->mCondition, ConditionState::kTrue);
-    EXPECT_THAT(newMetricProducers[count1Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::SCREEN_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count1Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::SCREEN_STATE_CHANGED, _)));
     EXPECT_EQ(newMetricProducers[count3Index]->getMetricId(), count3Id);
     EXPECT_EQ(newMetricProducers[count3Index]->mConditionTrackerIndex, -1);
     EXPECT_EQ(newMetricProducers[count3Index]->mCondition, ConditionState::kTrue);
-    EXPECT_TRUE(newMetricProducers[count3Index]->getSlicedStateAtoms().empty());
+    EXPECT_TRUE(newMetricProducers[count3Index]->mStateInfoMap.empty());
     EXPECT_EQ(newMetricProducers[count6Index]->getMetricId(), count6Id);
     EXPECT_EQ(newMetricProducers[count6Index]->mConditionTrackerIndex, predicate1Index);
     EXPECT_EQ(newMetricProducers[count6Index]->mCondition, ConditionState::kTrue);
-    EXPECT_THAT(newMetricProducers[count6Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::SCREEN_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count6Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::SCREEN_STATE_CHANGED, _)));
 
     oldMetricProducers.clear();
     // Ensure that the screen state StateTracker did not get deleted and replaced.
-    EXPECT_EQ(StateManager::getInstance().getStateTrackersCount(), 1);
-    FieldValue screenState = StateManager::getInstance().getStateValue(util::SCREEN_STATE_CHANGED,
-                                                                       DEFAULT_DIMENSION_KEY);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 1);
+    FieldValue screenState =
+            globalStateManager->getStateValue(util::SCREEN_STATE_CHANGED, DEFAULT_DIMENSION_KEY);
     EXPECT_EQ(screenState.mValue.get<int32_t>(), android::view::DisplayStateEnum::DISPLAY_STATE_ON);
 
     EXPECT_EQ(invalidEntities.size(), 3);
@@ -5215,15 +5298,16 @@ TEST_F(ConfigUpdateTest, TestUpdateGaugeMetricsHasInvalidMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     EXPECT_FALSE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, replacedMatchers,
-            newAtomMatchingTrackers, newConditionTrackerMap, /*replacedConditions=*/{},
-            newConditionTrackers, conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            newConditionTrackerMap, /*replacedConditions=*/{}, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
+            provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
+            conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {gauge2Id, gauge2Index},
             {gauge4Id, gauge4Index},
@@ -5522,8 +5606,10 @@ TEST_F(ConfigUpdateTest, TestUpdateDurationMetricsHasInvalidMetrics) {
     unordered_map<int64_t, int> stateAtomIdMap;
     unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
     map<int64_t, uint64_t> stateProtoHashes;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
+
+    EXPECT_TRUE(initStates(key, newConfig, nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
 
     // Output data structures to validate.
     unordered_map<int64_t, int> newMetricProducerMap;
@@ -5537,14 +5623,16 @@ TEST_F(ConfigUpdateTest, TestUpdateDurationMetricsHasInvalidMetrics) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     EXPECT_FALSE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, /*replacedMatchers=*/{}, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {{duration2Id, duration2Index},
                                                              {duration4Id, duration4Index},
@@ -5773,8 +5861,10 @@ TEST_F(ConfigUpdateTest, TestUpdateValueMetricsHasInvalidMetrics) {
     unordered_map<int64_t, int> stateAtomIdMap;
     unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
     map<int64_t, uint64_t> stateProtoHashes;
-    EXPECT_TRUE(initStates(newConfig, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                           invalidEntities));
+
+    EXPECT_TRUE(initStates(key, newConfig, /*uidMap=*/nullptr, globalStateManager,
+                           sp<StateManager>::make(asyncTaskQueue), stateIdToInfoMap,
+                           stateProtoHashes, invalidEntities));
 
     // Output data structures to validate.
     unordered_map<int64_t, int> newMetricProducerMap;
@@ -5789,14 +5879,16 @@ TEST_F(ConfigUpdateTest, TestUpdateValueMetricsHasInvalidMetrics) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_FALSE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, stateAtomIdMap, allStateGroupMaps, replacedStates,
-            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
-            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
-            metricsWithActivation, replacedMetrics, invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, /*replacedMatchers=*/{}, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, replacedStates, oldMetricProducerMap, oldMetricProducers, provider,
+            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
+            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
+            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
+            invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {value2Id, value2Index},
@@ -5999,15 +6091,16 @@ TEST_F(ConfigUpdateTest, TestUpdateKllMetricsHasInvalidMetrics) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<int64_t, ConditionProtoAndTracker> allConditionsMap;
     EXPECT_FALSE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, newAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            newAtomMatchingTrackers, newConditionTrackerMap, replacedConditions,
-            newConditionTrackers, conditionCache, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, /*replacedMatchers=*/{}, newAtomMatchingTrackers,
+            newConditionTrackerMap, replacedConditions, newConditionTrackers, conditionCache,
+            stateIdToInfoMap, /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers,
+            provider, allConditionsMap, newMetricProducerMap, newMetricProducers,
+            conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     unordered_map<int64_t, int> expectedMetricProducerMap = {
             {kll2Id, kll2Index},
@@ -6179,16 +6272,15 @@ TEST_F(ConfigUpdateTest, TestUpdateAlertsHasInvalidAlert) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     EXPECT_TRUE(updateMetrics(
-            key, config, /*timeBaseNs=*/123, currentTimeNs, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, oldAtomMatchingTrackerMap, /*replacedMatchers*/ {},
-            oldAtomMatchingTrackers, oldConditionTrackerMap, /*replacedConditions=*/{},
-            oldConditionTrackers, {ConditionState::kUnknown}, /*stateAtomIdMap*/ {},
-            /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, config, /*timeBaseNs=*/123, currentTimeNs, new StatsPullerManager(asyncTaskQueue),
+            globalStateManager, sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            oldAtomMatchingTrackerMap, /*replacedMatchers*/ {}, oldAtomMatchingTrackers,
+            oldConditionTrackerMap, /*replacedConditions=*/{}, oldConditionTrackers,
+            {ConditionState::kUnknown}, stateIdToInfoMap, /*replacedStates=*/{},
+            oldMetricProducerMap, oldMetricProducers, provider, allConditionsMap,
+            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
+            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     EXPECT_EQ(replacedMetrics, set<int64_t>({countMetricId}));
 
@@ -6389,17 +6481,18 @@ TEST_P(ConfigUpdateDimLimitTest, TestDimLimit) {
     set<int64_t> replacedMetrics;
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+
     EXPECT_TRUE(updateMetrics(
-            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
-            oldAtomMatchingTrackerMap, oldAtomMatchingTrackerMap, /*replacedMatchers=*/{},
-            oldAtomMatchingTrackers, oldConditionTrackerMap, /*replacedConditions=*/{},
-            oldConditionTrackers,
-            /*conditionCache=*/{}, /*stateAtomIdMap=*/{}, /*allStateGroupMaps=*/{},
-            /*replacedStates=*/{}, oldMetricProducerMap, oldMetricProducers, provider,
-            allConditionsMap, newMetricProducerMap, newMetricProducers, conditionToMetricMap,
-            trackerToMetricMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, replacedMetrics,
-            invalidEntities));
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            oldAtomMatchingTrackerMap, /*replacedMatchers=*/{}, oldAtomMatchingTrackers,
+            oldConditionTrackerMap, /*replacedConditions=*/{}, oldConditionTrackers,
+            /*conditionCache=*/{}, stateIdToInfoMap, /*replacedStates=*/{}, oldMetricProducerMap,
+            oldMetricProducers, provider, allConditionsMap, newMetricProducerMap,
+            newMetricProducers, conditionToMetricMap, trackerToMetricMap, noReportMetricIds,
+            activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
 
     ASSERT_EQ(5u, oldMetricProducers.size());
     ASSERT_EQ(5u, newMetricProducers.size());
@@ -6453,6 +6546,599 @@ TEST_P(ConfigUpdateDimLimitTest, TestDimLimit) {
     producer = newMetricProducers[newMetricProducerMap.at(newConfig.kll_metric(0).id())];
     kllProducer = static_cast<KllMetricProducer*>(producer.get());
     EXPECT_EQ(kllProducer->mDimensionHardLimit, actualLimit);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricPreserve) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_PRESERVE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricReplace) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change start matcher atom ID, causing start matcher replacement.
+    StatsdConfig newConfig;
+    AtomMatcher newStartMatcher = CreateSimpleAtomMatcher("START", 100);
+    EXPECT_EQ(newStartMatcher.id(), startMatcher.id());
+    *newConfig.add_atom_matcher() = newStartMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    EXPECT_NE(replacedMatchers.find(startMatcher.id()), replacedMatchers.end());
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    // Since its start matcher was replaced, the JourneyMetric must be replaced!
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricReplaceRequiredEventMatcher) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    AtomMatcher requiredMatcher = CreateSimpleAtomMatcher("REQUIRED", 12);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+    *config.add_atom_matcher() = requiredMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+
+    // Add required group with requiredMatcher
+    OrJourneyEventGroup* group = journeyMetric.add_and_required_groups();
+    group->add_events()->set_matcher_id(requiredMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change required matcher atom ID, causing required matcher replacement.
+    StatsdConfig newConfig;
+    AtomMatcher newRequiredMatcher = CreateSimpleAtomMatcher("REQUIRED", 120);
+    EXPECT_EQ(newRequiredMatcher.id(), requiredMatcher.id());
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = newRequiredMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    EXPECT_NE(replacedMatchers.find(requiredMatcher.id()), replacedMatchers.end());
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    // Since its required matcher was replaced, the JourneyMetric must be replaced!
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricReplaceExcludedEventMatcher) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    AtomMatcher excludedMatcher = CreateSimpleAtomMatcher("EXCLUDED", 13);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+    *config.add_atom_matcher() = excludedMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+
+    // Add excluded event
+    journeyMetric.add_excluded_events()->set_matcher_id(excludedMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change excluded matcher atom ID, causing excluded matcher replacement.
+    StatsdConfig newConfig;
+    AtomMatcher newExcludedMatcher = CreateSimpleAtomMatcher("EXCLUDED", 130);
+    EXPECT_EQ(newExcludedMatcher.id(), excludedMatcher.id());
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = newExcludedMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    EXPECT_NE(replacedMatchers.find(excludedMatcher.id()), replacedMatchers.end());
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    // Since its excluded matcher was replaced, the JourneyMetric must be replaced!
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricNew) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    *config.add_atom_matcher() = startMatcher;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Add a new JourneyMetric
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = startMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_NEW);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricReplaceEndMatcher) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change end matcher atom ID, causing end matcher replacement.
+    StatsdConfig newConfig;
+    AtomMatcher newEndMatcher = CreateSimpleAtomMatcher("END", 110);
+    EXPECT_EQ(newEndMatcher.id(), endMatcher.id());
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = newEndMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    EXPECT_NE(replacedMatchers.find(endMatcher.id()), replacedMatchers.end());
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            replacedMatchers, /*replacedConditions=*/{}, /*replacedStates=*/{}, metricUpdateStatus,
+            invalidEntities));
+
+    // Since its end matcher was replaced, the JourneyMetric must be replaced!
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricDefinitionChange_Timeout) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    journeyMetric.set_time_out_ms(1000);
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change timeout
+    journeyMetric.set_time_out_ms(2000);
+
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            /*replacedMatchers=*/{}, /*replacedConditions=*/{}, /*replacedStates=*/{},
+            metricUpdateStatus, invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricDefinitionChange_MaxActiveJourneys) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    journeyMetric.set_max_active_journeys(100);
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change max_active_journeys
+    journeyMetric.set_max_active_journeys(200);
+
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            /*replacedMatchers=*/{}, /*replacedConditions=*/{}, /*replacedStates=*/{},
+            metricUpdateStatus, invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricDefinitionChange_ChangeMultipleEventBounds) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    journeyMetric.set_event_bounds(JourneyMetric::LAST_START_TO_FIRST_END);
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Change event_bounds
+    journeyMetric.set_event_bounds(JourneyMetric::FIRST_START_TO_FIRST_END);
+
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            /*replacedMatchers=*/{}, /*replacedConditions=*/{}, /*replacedStates=*/{},
+            metricUpdateStatus, invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestJourneyMetricDefinitionChange_AddRequiredGroup) {
+    StatsdConfig config;
+    AtomMatcher startMatcher = CreateSimpleAtomMatcher("START", 10);
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    AtomMatcher requiredMatcher = CreateSimpleAtomMatcher("REQUIRED", 12);
+    *config.add_atom_matcher() = startMatcher;
+    *config.add_atom_matcher() = endMatcher;
+    *config.add_atom_matcher() = requiredMatcher;
+
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY1"));
+    journeyMetric.mutable_start()->set_matcher_id(startMatcher.id());
+    journeyMetric.mutable_end()->set_matcher_id(endMatcher.id());
+    *config.add_journey_metric() = journeyMetric;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // Add required group
+    OrJourneyEventGroup* group = journeyMetric.add_and_required_groups();
+    group->add_events()->set_matcher_id(requiredMatcher.id());
+
+    StatsdConfig newConfig;
+    *newConfig.add_atom_matcher() = startMatcher;
+    *newConfig.add_atom_matcher() = endMatcher;
+    *newConfig.add_atom_matcher() = requiredMatcher;
+    *newConfig.add_journey_metric() = journeyMetric;
+
+    unordered_map<int64_t, UpdateStatus> metricUpdateStatus;
+    EXPECT_TRUE(determineAllMetricUpdateStatuses(
+            newConfig, oldMetricProducerMap, oldMetricProducers, /*metricToActivationMap=*/{},
+            /*replacedMatchers=*/{}, /*replacedConditions=*/{}, /*replacedStates=*/{},
+            metricUpdateStatus, invalidEntities));
+
+    EXPECT_EQ(metricUpdateStatus[journeyMetric.id()], UPDATE_REPLACE);
+}
+
+TEST_F(ConfigUpdateTest, TestUpdateJourneyMetrics) {
+    StatsdConfig config;
+
+    // Matchers
+    AtomMatcher startMatcherPreserved = CreateSimpleAtomMatcher("START_PRESERVED", 20);
+    int64_t startMatcherPreservedId = startMatcherPreserved.id();
+    *config.add_atom_matcher() = startMatcherPreserved;
+
+    AtomMatcher startMatcherReplaced = CreateSimpleAtomMatcher("START_REPLACED", 10);
+    int64_t startMatcherReplacedId = startMatcherReplaced.id();
+    *config.add_atom_matcher() = startMatcherReplaced;
+
+    AtomMatcher endMatcher = CreateSimpleAtomMatcher("END", 11);
+    int64_t endMatcherId = endMatcher.id();
+    *config.add_atom_matcher() = endMatcher;
+
+    AtomMatcher intermediaryMatcher = CreateSimpleAtomMatcher("INTERMEDIARY", 12);
+    int64_t intermediaryMatcherId = intermediaryMatcher.id();
+    *config.add_atom_matcher() = intermediaryMatcher;
+
+    AtomMatcher requiredMatcher = CreateSimpleAtomMatcher("REQUIRED", 13);
+    int64_t requiredMatcherId = requiredMatcher.id();
+    *config.add_atom_matcher() = requiredMatcher;
+
+    AtomMatcher excludedMatcher = CreateSimpleAtomMatcher("EXCLUDED", 14);
+    int64_t excludedMatcherId = excludedMatcher.id();
+    *config.add_atom_matcher() = excludedMatcher;
+
+    // Journey 1: Will be preserved.
+    // Depends on startMatcherPreserved (preserved) and endMatcher (preserved).
+    JourneyMetric journey1;
+    journey1.set_id(StringToId("JOURNEY1"));
+    journey1.mutable_start()->set_matcher_id(startMatcherPreservedId);
+    journey1.mutable_end()->set_matcher_id(endMatcherId);
+    *config.add_journey_metric() = journey1;
+
+    // Journey 2: Will be replaced (definition change: timeout).
+    // Depends on startMatcherPreserved (preserved) and endMatcher (preserved).
+    JourneyMetric journey2;
+    journey2.set_id(StringToId("JOURNEY2"));
+    journey2.mutable_start()->set_matcher_id(startMatcherPreservedId);
+    journey2.mutable_end()->set_matcher_id(endMatcherId);
+    journey2.set_time_out_ms(1000);
+    *config.add_journey_metric() = journey2;
+
+    // Journey 3: Will be replaced (dependency change: startMatcherReplaced replaced).
+    // Depends on startMatcherReplaced (replaced) and endMatcher (preserved).
+    JourneyMetric journey3;
+    journey3.set_id(StringToId("JOURNEY3"));
+    journey3.mutable_start()->set_matcher_id(startMatcherReplacedId);
+    journey3.mutable_end()->set_matcher_id(endMatcherId);
+    *config.add_journey_metric() = journey3;
+
+    // Journey 4: Will be deleted.
+    JourneyMetric journey4;
+    journey4.set_id(StringToId("JOURNEY4"));
+    journey4.mutable_start()->set_matcher_id(startMatcherPreservedId);
+    journey4.mutable_end()->set_matcher_id(endMatcherId);
+    *config.add_journey_metric() = journey4;
+
+    EXPECT_TRUE(initConfig(config));
+
+    // --- Prepare New Config ---
+    StatsdConfig newConfig;
+
+    // New Journey 5.
+    JourneyMetric journey5;
+    journey5.set_id(StringToId("JOURNEY5"));
+    journey5.mutable_start()->set_matcher_id(startMatcherPreservedId);
+    journey5.mutable_end()->set_matcher_id(endMatcherId);
+
+    // Change journey2 timeout.
+    journey2.set_time_out_ms(2000);
+
+    *newConfig.add_journey_metric() = journey5;  // new, index 0
+    const int journey5Index = 0;
+    *newConfig.add_journey_metric() = journey2;  // replaced (definition), index 1
+    const int journey2Index = 1;
+    *newConfig.add_journey_metric() = journey1;  // preserved, index 2
+    const int journey1Index = 2;
+    *newConfig.add_journey_metric() = journey3;  // replaced (dependency), index 3
+    const int journey3Index = 3;
+
+    // Add matchers in DIFFERENT order to force index changes.
+    // startMatcherReplaced is replaced (atom 10 -> 100).
+    AtomMatcher newStartMatcherReplaced = CreateSimpleAtomMatcher("START_REPLACED", 100);
+
+    *newConfig.add_atom_matcher() = excludedMatcher;          // new index 0 (old 5)
+    *newConfig.add_atom_matcher() = requiredMatcher;          // new index 1 (old 4)
+    *newConfig.add_atom_matcher() = intermediaryMatcher;      // new index 2 (old 3)
+    *newConfig.add_atom_matcher() = endMatcher;               // new index 3 (old 2)
+    *newConfig.add_atom_matcher() = newStartMatcherReplaced;  // new index 4 (old 1) - REPLACED
+    *newConfig.add_atom_matcher() = startMatcherPreserved;    // new index 5 (old 0) - PRESERVED
+
+    // Run updateAtomMatchingTrackers to get new trackers and replacedMatchers.
+    unordered_map<int, vector<int>> allTagIdsToMatchersMap;
+    vector<sp<AtomMatchingTracker>> newAtomMatchingTrackers;
+    unordered_map<int64_t, int> newAtomMatchingTrackerMap;
+    set<int64_t> replacedMatchers;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    EXPECT_TRUE(updateAtomMatchingTrackers(newConfig, uidMap, oldAtomMatchingTrackerMap,
+                                           oldAtomMatchingTrackers, allTagIdsToMatchersMap,
+                                           newAtomMatchingTrackerMap, newAtomMatchingTrackers,
+                                           replacedMatchers, invalidEntities));
+
+    // Verify updateAtomMatchingTrackers did what we expected.
+    EXPECT_EQ(replacedMatchers.size(), 1);
+    EXPECT_NE(replacedMatchers.find(startMatcherReplacedId), replacedMatchers.end());
+
+    const int newStartPreservedIndex = newAtomMatchingTrackerMap[startMatcherPreservedId];
+    const int newStartReplacedIndex = newAtomMatchingTrackerMap[startMatcherReplacedId];
+    const int newEndMatcherIndex = newAtomMatchingTrackerMap[endMatcherId];
+    EXPECT_EQ(newStartPreservedIndex, 5);
+    EXPECT_EQ(newStartReplacedIndex, 4);
+    EXPECT_EQ(newEndMatcherIndex, 3);
+
+    // Make sure preserved matcher tracker is same.
+    EXPECT_EQ(oldAtomMatchingTrackers[oldAtomMatchingTrackerMap.at(startMatcherPreservedId)],
+              newAtomMatchingTrackers[newStartPreservedIndex]);
+    // Make sure replaced matcher tracker is different.
+    EXPECT_NE(oldAtomMatchingTrackers[oldAtomMatchingTrackerMap.at(startMatcherReplacedId)],
+              newAtomMatchingTrackers[newStartReplacedIndex]);
+
+    // --- Run updateMetrics ---
+    unordered_map<int64_t, int> newMetricProducerMap;
+    vector<sp<MetricProducer>> newMetricProducers;
+    unordered_map<int, vector<int>> conditionToMetricMap;
+    unordered_map<int, vector<int>> trackerToMetricMap;
+    set<int64_t> noReportMetricIds;
+    unordered_map<int, vector<int>> activationAtomTrackerToMetricMap;
+    unordered_map<int, vector<int>> deactivationAtomTrackerToMetricMap;
+    vector<int> metricsWithActivation;
+    set<int64_t> replacedMetrics;
+    sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
+    vector<sp<ConditionTracker>> newConditionTrackers;
+
+    EXPECT_TRUE(updateMetrics(
+            key, newConfig, /*timeBaseNs=*/123, /*currentTimeNs=*/12345,
+            new StatsPullerManager(asyncTaskQueue), globalStateManager,
+            sp<StateManager>::make(asyncTaskQueue), oldAtomMatchingTrackerMap,
+            newAtomMatchingTrackerMap, replacedMatchers, newAtomMatchingTrackers,
+            /*newConditionTrackerMap=*/{}, /*replacedConditions=*/{}, newConditionTrackers,
+            /*conditionCache=*/{}, /*stateIdToInfoMap=*/{}, /*replacedStates=*/{},
+            oldMetricProducerMap, oldMetricProducers, provider, /*allConditionsMap=*/{},
+            newMetricProducerMap, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
+            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, replacedMetrics, invalidEntities, *asyncTaskQueue));
+
+    unordered_map<int64_t, int> expectedMetricProducerMap = {
+            {journey1.id(), journey1Index},
+            {journey2.id(), journey2Index},
+            {journey3.id(), journey3Index},
+            {journey5.id(), journey5Index},
+    };
+    EXPECT_THAT(newMetricProducerMap, ContainerEq(expectedMetricProducerMap));
+    EXPECT_EQ(replacedMetrics, set<int64_t>({journey2.id(), journey3.id()}));
+
+    ASSERT_EQ(newMetricProducers.size(), 4);
+    // journey1 is preserved, so pointers must be equal.
+    EXPECT_EQ(oldMetricProducers[oldMetricProducerMap.at(journey1.id())],
+              newMetricProducers[newMetricProducerMap.at(journey1.id())]);
+
+    // journey2 and 3 are replaced, so pointers must be different.
+    EXPECT_NE(oldMetricProducers[oldMetricProducerMap.at(journey2.id())],
+              newMetricProducers[newMetricProducerMap.at(journey2.id())]);
+    EXPECT_NE(oldMetricProducers[oldMetricProducerMap.at(journey3.id())],
+              newMetricProducers[newMetricProducerMap.at(journey3.id())]);
+
+    // Verify trackerToMetricMap.
+    // journey1, 2, 5 use startMatcherPreserved (new index 5) and endMatcher (new index 3).
+    // journey3 uses startMatcherReplaced (new index 4) and endMatcher (new index 3).
+    EXPECT_THAT(trackerToMetricMap[newStartPreservedIndex],
+                UnorderedElementsAre(journey1Index, journey2Index, journey5Index));
+    EXPECT_THAT(trackerToMetricMap[newStartReplacedIndex], UnorderedElementsAre(journey3Index));
+    EXPECT_THAT(trackerToMetricMap[newEndMatcherIndex],
+                UnorderedElementsAre(journey1Index, journey2Index, journey3Index, journey5Index));
+
+    // Verify tracker indices in the producers are updated correctly.
+    // For preserved journey1:
+    sp<MetricProducer> producer = newMetricProducers[journey1Index];
+    JourneyMetricProducer* journeyProducer1 = static_cast<JourneyMetricProducer*>(producer.get());
+    EXPECT_EQ(journeyProducer1->mStartIndex, newStartPreservedIndex);
+    EXPECT_EQ(journeyProducer1->mEndIndex, newEndMatcherIndex);
+
+    // For replaced journey2:
+    producer = newMetricProducers[journey2Index];
+    JourneyMetricProducer* journeyProducer2 = static_cast<JourneyMetricProducer*>(producer.get());
+    EXPECT_EQ(journeyProducer2->mStartIndex, newStartPreservedIndex);
+    EXPECT_EQ(journeyProducer2->mEndIndex, newEndMatcherIndex);
+
+    // For replaced journey3:
+    producer = newMetricProducers[journey3Index];
+    JourneyMetricProducer* journeyProducer3 = static_cast<JourneyMetricProducer*>(producer.get());
+    EXPECT_EQ(journeyProducer3->mStartIndex, newStartReplacedIndex);
+    EXPECT_EQ(journeyProducer3->mEndIndex, newEndMatcherIndex);
 }
 
 }  // namespace statsd

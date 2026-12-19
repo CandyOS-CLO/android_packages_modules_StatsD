@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "metrics_test_helper.h"
+#include "src/state/StateManager.h"
 #include "src/stats_log_util.h"
 #include "stats_event.h"
 #include "tests/statsd_test_util.h"
@@ -63,8 +64,8 @@ void makeLogEvent(LogEvent* logEvent, int64_t timestampNs, int atomId, string ui
 StatsLogReport onDumpReport(CountMetricProducer& producer, int64_t dumpTimeNs) {
     ProtoOutputStream output;
     set<int32_t> usedUids;
-    producer.onDumpReport(dumpTimeNs, true /*include current partial bucket*/, true /*erase data*/,
-                          FAST, nullptr, usedUids, &output);
+    producer.onDumpReport(dumpTimeNs, 0 /*wallClockNs*/, true /*include current partial bucket*/,
+                          true /*erase data*/, FAST, nullptr, usedUids, &output);
     return outputStreamToProto(&output);
 }
 }  // namespace
@@ -85,7 +86,7 @@ TEST(CountMetricProducerTest, TestFirstBucket) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /*-1 meaning no condition*/, {},
                                       wizard, protoHash, 5, 600 * NS_PER_SEC + NS_PER_SEC / 2,
-                                      provider);
+                                      provider, /*stateTrackerMap=*/{});
     EXPECT_EQ(600500000000, countProducer.mCurrentBucketStartTimeNs);
     EXPECT_EQ(10, countProducer.mCurrentBucketNum);
     EXPECT_EQ(660000000005, countProducer.getCurrentBucketEndTimeNs());
@@ -106,7 +107,7 @@ TEST(CountMetricProducerTest, TestNonDimensionalEvents) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /*-1 meaning no condition*/, {},
                                       wizard, protoHash, bucketStartTimeNs, bucketStartTimeNs,
-                                      provider);
+                                      provider, /*stateTrackerMap=*/{});
 
     // 2 events in bucket 1.
     LogEvent event1(/*uid=*/0, /*pid=*/0);
@@ -170,7 +171,8 @@ TEST(CountMetricProducerTest, TestEventsWithNonSlicedCondition) {
 
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, 0, {ConditionState::kUnknown}, wizard,
-                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider);
+                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider,
+                                      /*stateTrackerMap=*/{});
     assertConditionTimer(countProducer.mConditionTimer, false, 0, 0);
 
     countProducer.onConditionChanged(true, bucketStartTimeNs);
@@ -241,9 +243,9 @@ TEST(CountMetricProducerTest, TestEventsWithSlicedCondition) {
     EXPECT_CALL(*wizard, query(_, key2, _)).WillOnce(Return(ConditionState::kTrue));
 
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-    CountMetricProducer countProducer(kConfigKey, metric, 0 /*condition tracker index*/,
-                                      {ConditionState::kUnknown}, wizard, protoHash,
-                                      bucketStartTimeNs, bucketStartTimeNs, provider);
+    CountMetricProducer countProducer(
+            kConfigKey, metric, 0 /*condition tracker index*/, {ConditionState::kUnknown}, wizard,
+            protoHash, bucketStartTimeNs, bucketStartTimeNs, provider, /*stateTrackerMap=*/{});
 
     countProducer.onMatchedLogEvent(1 /*log matcher index*/, event1);
     countProducer.flushIfNeededLocked(bucketStartTimeNs + 1);
@@ -282,7 +284,8 @@ TEST_P(CountMetricProducerTest_PartialBucket, TestSplitInCurrentBucket) {
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /* no condition */, {}, wizard,
-                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider);
+                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider,
+                                      /*stateTrackerMap=*/{});
 
     sp<AnomalyTracker> anomalyTracker =
             countProducer.addAnomalyTracker(alert, alarmMonitor, UPDATE_NEW, bucketStartTimeNs);
@@ -351,7 +354,8 @@ TEST_P(CountMetricProducerTest_PartialBucket, TestSplitInNextBucket) {
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /* no condition */, {}, wizard,
-                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider);
+                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider,
+                                      /*stateTrackerMap=*/{});
 
     // Bucket is flushed yet.
     LogEvent event1(/*uid=*/0, /*pid=*/0);
@@ -413,7 +417,8 @@ TEST(CountMetricProducerTest, TestSplitOnAppUpgradeDisabled) {
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /* no condition */, {}, wizard,
-                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider);
+                                      protoHash, bucketStartTimeNs, bucketStartTimeNs, provider,
+                                      /*stateTrackerMap=*/{});
 
     sp<AnomalyTracker> anomalyTracker =
             countProducer.addAnomalyTracker(alert, alarmMonitor, UPDATE_NEW, bucketStartTimeNs);
@@ -483,7 +488,7 @@ TEST(CountMetricProducerTest, TestAnomalyDetectionUnSliced) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /*-1 meaning no condition*/, {},
                                       wizard, protoHash, bucketStartTimeNs, bucketStartTimeNs,
-                                      provider);
+                                      provider, /*stateTrackerMap=*/{});
 
     sp<AnomalyTracker> anomalyTracker =
             countProducer.addAnomalyTracker(alert, alarmMonitor, UPDATE_NEW, bucketStartTimeNs);
@@ -547,7 +552,8 @@ TEST(CountMetricProducerTest, TestOneWeekTimeUnit) {
 
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     CountMetricProducer countProducer(kConfigKey, metric, -1 /* meaning no condition */, {}, wizard,
-                                      protoHash, oneDayNs, fiveWeeksNs, provider);
+                                      protoHash, oneDayNs, fiveWeeksNs, provider,
+                                      /*stateTrackerMap=*/{});
 
     int64_t fiveWeeksOneDayNs = fiveWeeksNs + oneDayNs;
 
@@ -567,9 +573,9 @@ TEST(CountMetricProducerTest, TestCorruptedDataReason_WhatLoss) {
 
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-    CountMetricProducer countProducer(kConfigKey, metric, 0 /*condition index*/,
-                                      {ConditionState::kUnknown}, wizard, protoHash,
-                                      bucketStartTimeNs, bucketStartTimeNs, provider);
+    CountMetricProducer countProducer(
+            kConfigKey, metric, 0 /*condition index*/, {ConditionState::kUnknown}, wizard,
+            protoHash, bucketStartTimeNs, bucketStartTimeNs, provider, /*stateTrackerMap=*/{});
 
     countProducer.onMatchedLogEventLost(tagId, DATA_CORRUPTED_SOCKET_LOSS,
                                         MetricProducer::LostAtomType::kWhat);
@@ -610,9 +616,9 @@ TEST(CountMetricProducerTest, TestCorruptedDataReason_ConditionLoss) {
 
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-    CountMetricProducer countProducer(kConfigKey, metric, 0 /*condition index*/,
-                                      {ConditionState::kUnknown}, wizard, protoHash,
-                                      bucketStartTimeNs, bucketStartTimeNs, provider);
+    CountMetricProducer countProducer(
+            kConfigKey, metric, 0 /*condition index*/, {ConditionState::kUnknown}, wizard,
+            protoHash, bucketStartTimeNs, bucketStartTimeNs, provider, /*stateTrackerMap=*/{});
 
     countProducer.onMatchedLogEventLost(conditionId, DATA_CORRUPTED_SOCKET_LOSS,
                                         MetricProducer::LostAtomType::kCondition);
@@ -642,9 +648,9 @@ TEST(CountMetricProducerTest, TestCorruptedDataReason_StateLoss) {
 
     sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
-    CountMetricProducer countProducer(kConfigKey, metric, 0 /*condition index*/,
-                                      {ConditionState::kUnknown}, wizard, protoHash,
-                                      bucketStartTimeNs, bucketStartTimeNs, provider);
+    CountMetricProducer countProducer(
+            kConfigKey, metric, 0 /*condition index*/, {ConditionState::kUnknown}, wizard,
+            protoHash, bucketStartTimeNs, bucketStartTimeNs, provider, /*stateTrackerMap=*/{});
 
     countProducer.onStateEventLost(stateAtomId, DATA_CORRUPTED_SOCKET_LOSS);
     {

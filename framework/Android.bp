@@ -17,25 +17,22 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
-genrule {
-    name: "statslog-statsd-java-gen",
-    tools: ["stats-log-api-gen"],
-    cmd: "$(location stats-log-api-gen) --java $(out) --module statsd" +
-        " --javaPackage com.android.internal.statsd --javaClass StatsdStatsLog",
-    out: ["com/android/internal/statsd/StatsdStatsLog.java"],
-}
-
-java_library_static {
+java_stats_log_library {
     name: "statslog-statsd",
-    srcs: [
-        ":statslog-statsd-java-gen",
-    ],
+    module_name: "statsd",
+    package_name: "com.android.internal.statsd",
+    class_name: "StatsdStatsLog",
+    sdk_version: "module_current",
     libs: [
-        "androidx.annotation_annotation",
+        "framework-statsd.stubs.module_lib",
     ],
     visibility: [
         "//cts/hostsidetests/statsd/apps:__subpackages__",
         "//vendor:__subpackages__",
+        "//packages/modules/StatsD/framework",
+    ],
+    apex_available: [
+        "com.android.os.statsd",
     ],
 }
 
@@ -47,7 +44,11 @@ filegroup {
         ":framework-statsd-aidl-sources",
         ":statslog-statsd-java-gen",
     ],
-    visibility: ["//packages/modules/StatsD/framework:__subpackages__"],
+    visibility: [
+        // To help detect AIDL stub calls -> API impls call in xTS tests.
+        "//cts/tools/shell-api-extractor",
+        "//packages/modules/StatsD/framework:__subpackages__",
+    ],
 }
 
 java_sdk_library {
@@ -102,7 +103,7 @@ java_sdk_library {
         "com.android.os.statsd",
         "test_com.android.os.statsd",
     ],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
 }
 
 filegroup {
@@ -131,7 +132,7 @@ cc_library_shared {
         "-Wthread-safety",
     ],
     apex_available: ["com.android.os.statsd"],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
     visibility: [
         "//packages/modules/StatsD/apex:__subpackages__",
     ],

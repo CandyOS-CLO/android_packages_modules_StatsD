@@ -15,6 +15,9 @@
 #include "StatsLogProcessor.h"
 
 #include <android-base/stringprintf.h>
+#include <android/binder_interface_utils.h>
+#include <com_android_os_statsd_flags.h>
+#include <flag_macros.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <stdio.h>
@@ -24,9 +27,9 @@
 #include "guardrail/StatsdStats.h"
 #include "logd/LogEvent.h"
 #include "packages/UidMap.h"
+#include "src/state/StateManager.h"
 #include "src/stats_log.pb.h"
 #include "src/statsd_config.pb.h"
-#include "state/StateManager.h"
 #include "statslog_statsdtest.h"
 #include "storage/StorageManager.h"
 #include "tests/statsd_test_util.h"
@@ -56,17 +59,21 @@ using ::testing::Expectation;
 class MockMetricsManager : public MetricsManager {
 public:
     MockMetricsManager(ConfigKey configKey = ConfigKey(1, 12345))
+        : MockMetricsManager(sp<AsyncTaskQueue>::make(), configKey) {
+    }
+    MockMetricsManager(sp<AsyncTaskQueue> queue, ConfigKey configKey = ConfigKey(1, 12345))
         : MetricsManager(configKey, StatsdConfig(), 1000, 1000, new UidMap(),
-                         new StatsPullerManager(),
+                         sp<StatsPullerManager>::make(queue),
                          new AlarmMonitor(
                                  10, [](const shared_ptr<IStatsCompanionService>&, int64_t) {},
                                  [](const shared_ptr<IStatsCompanionService>&) {}),
                          new AlarmMonitor(
                                  10, [](const shared_ptr<IStatsCompanionService>&, int64_t) {},
-                                 [](const shared_ptr<IStatsCompanionService>&) {})) {
+                                 [](const shared_ptr<IStatsCompanionService>&) {}),
+                         sp<StateManager>::make(queue), queue) {
     }
 
-    MOCK_METHOD0(byteSize, size_t());
+    MOCK_METHOD(ByteSizeInfo, getByteSizeInfo, (), (override));
 
     MOCK_METHOD1(dropData, void(const int64_t dropTimeNs));
 
@@ -82,7 +89,8 @@ public:
 
 TEST(StatsLogProcessorTest, TestRateLimitByteSize) {
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     // Construct the processor with a no-op sendBroadcast function that does nothing.
@@ -91,14 +99,14 @@ TEST(StatsLogProcessorTest, TestRateLimitByteSize) {
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
             [](const ConfigKey&, const string&, const vector<int64_t>&) {},
-            std::make_shared<LogEventFilter>());
+            std::make_shared<LogEventFilter>(), sp<StateManager>::make(queue), queue);
 
-    MockMetricsManager mockMetricsManager;
+    MockMetricsManager mockMetricsManager(queue);
 
     ConfigKey key(100, 12345);
     // Expect only the first flush to trigger a check for byte size since the last two are
     // rate-limited.
-    EXPECT_CALL(mockMetricsManager, byteSize()).Times(1);
+    EXPECT_CALL(mockMetricsManager, getByteSizeInfo()).Times(1);
     p.flushIfNecessaryLocked(key, mockMetricsManager);
     p.flushIfNecessaryLocked(key, mockMetricsManager);
     p.flushIfNecessaryLocked(key, mockMetricsManager);
@@ -106,26 +114,27 @@ TEST(StatsLogProcessorTest, TestRateLimitByteSize) {
 
 TEST(StatsLogProcessorTest, TestLogSources) {
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
     // Construct the processor with a no-op sendBroadcast function that does nothing.
     StatsLogProcessor p(
             m, pullerManager, anomalyAlarmMonitor, periodicAlarmMonitor, 0,
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
             [](const ConfigKey&, const string&, const vector<int64_t>&) {},
-            std::make_shared<LogEventFilter>());
+            std::make_shared<LogEventFilter>(), globalStateManager, queue);
 
-    StateManager::getInstance().clear();
     sp<TestStateListener> listener = new TestStateListener();
     int atomId = util::SCREEN_STATE_CHANGED;
-    StateManager::getInstance().registerListener(atomId, listener);
+    globalStateManager->addStateTracker(atomId)->registerListener(listener);
 
     uint64_t timestampNs = 1000000;
     // Log event from AID_ROOT.
     std::unique_ptr<LogEvent> event = CreateScreenStateChangedEvent(
-            timestampNs, android::view::DisplayStateEnum::DISPLAY_STATE_ON, AID_ROOT);
+            timestampNs, android::view::DisplayStateEnum::DISPLAY_STATE_ON);
     p.OnLogEvent(event.get());
     EXPECT_EQ(1, listener->updates.size());
     EXPECT_EQ(android::view::DisplayStateEnum::DISPLAY_STATE_ON, listener->updates[0].mState);
@@ -147,13 +156,12 @@ TEST(StatsLogProcessorTest, TestLogSources) {
     p.OnLogEvent(event.get());
     EXPECT_EQ(1, listener->updates.size());
     EXPECT_EQ(android::view::DisplayStateEnum::DISPLAY_STATE_OFF, listener->updates[0].mState);
-
-    StateManager::getInstance().unregisterListener(atomId, listener);
 }
 
 TEST(StatsLogProcessorTest, TestRateLimitBroadcast) {
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     int broadcastCount = 0;
@@ -165,15 +173,15 @@ TEST(StatsLogProcessorTest, TestRateLimitBroadcast) {
             },
             [](const int&, const vector<int64_t>&) { return true; },
             [](const ConfigKey&, const string&, const vector<int64_t>&) {},
-            std::make_shared<LogEventFilter>());
+            std::make_shared<LogEventFilter>(), sp<StateManager>::make(queue), queue);
 
-    MockMetricsManager mockMetricsManager;
+    MockMetricsManager mockMetricsManager(queue);
 
     ConfigKey key(100, 12345);
-    EXPECT_CALL(mockMetricsManager, byteSize())
+    EXPECT_CALL(mockMetricsManager, getByteSizeInfo())
             .Times(1)
-            .WillRepeatedly(
-                    ::testing::Return(int(StatsdStats::kDefaultMaxMetricsBytesPerConfig * .95)));
+            .WillRepeatedly(Return(MetricsManager::ByteSizeInfo{
+                    .totalBytes = size_t(StatsdStats::kDefaultMaxMetricsBytesPerConfig * .95)}));
 
     // Expect only one broadcast despite always returning a size that should trigger broadcast.
     p.flushIfNecessaryLocked(key, mockMetricsManager);
@@ -188,7 +196,8 @@ TEST(StatsLogProcessorTest, TestRateLimitBroadcast) {
 
 TEST(StatsLogProcessorTest, TestDropWhenByteSizeTooLarge) {
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     int broadcastCount = 0;
@@ -200,15 +209,15 @@ TEST(StatsLogProcessorTest, TestDropWhenByteSizeTooLarge) {
             },
             [](const int&, const vector<int64_t>&) { return true; },
             [](const ConfigKey&, const string&, const vector<int64_t>&) {},
-            std::make_shared<LogEventFilter>());
+            std::make_shared<LogEventFilter>(), sp<StateManager>::make(queue), queue);
 
-    MockMetricsManager mockMetricsManager;
+    MockMetricsManager mockMetricsManager(queue);
 
     ConfigKey key(100, 12345);
-    EXPECT_CALL(mockMetricsManager, byteSize())
+    EXPECT_CALL(mockMetricsManager, getByteSizeInfo())
             .Times(1)
-            .WillRepeatedly(
-                    ::testing::Return(int(StatsdStats::kDefaultMaxMetricsBytesPerConfig * 1.2)));
+            .WillRepeatedly(Return(MetricsManager::ByteSizeInfo{
+                    .totalBytes = size_t(StatsdStats::kDefaultMaxMetricsBytesPerConfig * 1.2)}));
 
     EXPECT_CALL(mockMetricsManager, dropData(_)).Times(1);
 
@@ -248,14 +257,19 @@ StatsdConfig makeRestrictedConfig(bool includeMetric = false) {
 class MockRestrictedMetricsManager : public MetricsManager {
 public:
     MockRestrictedMetricsManager(ConfigKey configKey = ConfigKey(1, 12345))
+        : MockRestrictedMetricsManager(sp<AsyncTaskQueue>::make(), configKey) {
+    }
+    MockRestrictedMetricsManager(sp<AsyncTaskQueue> queue,
+                                 ConfigKey configKey = ConfigKey(1, 12345))
         : MetricsManager(configKey, makeRestrictedConfig(), 1000, 1000, new UidMap(),
-                         new StatsPullerManager(),
+                         sp<StatsPullerManager>::make(queue),
                          new AlarmMonitor(
                                  10, [](const shared_ptr<IStatsCompanionService>&, int64_t) {},
                                  [](const shared_ptr<IStatsCompanionService>&) {}),
                          new AlarmMonitor(
                                  10, [](const shared_ptr<IStatsCompanionService>&, int64_t) {},
-                                 [](const shared_ptr<IStatsCompanionService>&) {})) {
+                                 [](const shared_ptr<IStatsCompanionService>&) {}),
+                         sp<StateManager>::make(queue), queue) {
     }
 
     MOCK_METHOD(void, onLogEvent, (const LogEvent& event), (override));
@@ -265,7 +279,7 @@ public:
                  const DumpLatency dumpLatency, std::set<string>* str_set,
                  std::set<int32_t>& usedUids, android::util::ProtoOutputStream* protoOutput),
                 (override));
-    MOCK_METHOD(size_t, byteSize, (), (override));
+    MOCK_METHOD(ByteSizeInfo, getByteSizeInfo, (), (override));
     MOCK_METHOD(void, flushRestrictedData, (), (override));
 };
 
@@ -274,7 +288,8 @@ TEST(StatsLogProcessorTest, TestUidMapHasSnapshot) {
     StatsdConfig config = MakeConfig(true);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     UidData uidData;
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 1, /*version*/ 1, "v1", "p1");
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 2, /*version*/ 2, "v2", "p2");
@@ -292,7 +307,8 @@ TEST(StatsLogProcessorTest, TestUidMapHasSnapshot) {
                 return true;
             },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config);
     EXPECT_CALL(*mockLogEventFilter, setAtomIds(atomIdsList, &p)).Times(1);
@@ -317,7 +333,8 @@ TEST(StatsLogProcessorTest, TestEmptyConfigHasNoUidMap) {
     StatsdConfig config = MakeConfig(false);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     UidData uidData;
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 1, /*version*/ 1, "v1", "p1");
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 2, /*version*/ 2, "v2", "p2");
@@ -335,7 +352,8 @@ TEST(StatsLogProcessorTest, TestEmptyConfigHasNoUidMap) {
                 return true;
             },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config);
     EXPECT_CALL(*mockLogEventFilter, setAtomIds(atomIdsList, &p)).Times(1);
@@ -361,7 +379,8 @@ TEST(StatsLogProcessorTest, TestReportIncludesSubConfig) {
     annotation->set_field_int32(2);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     int broadcastCount = 0;
@@ -375,7 +394,8 @@ TEST(StatsLogProcessorTest, TestReportIncludesSubConfig) {
                 return true;
             },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config);
     EXPECT_CALL(*mockLogEventFilter, setAtomIds(atomIdsList, &p)).Times(1);
@@ -448,7 +468,8 @@ TEST(StatsLogProcessorTest, TestPullUidProviderSetOnConfigUpdate) {
     StatsdConfig config = MakeConfig(false);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     std::shared_ptr<MockLogEventFilter> mockLogEventFilter = std::make_shared<MockLogEventFilter>();
@@ -458,7 +479,8 @@ TEST(StatsLogProcessorTest, TestPullUidProviderSetOnConfigUpdate) {
             m, pullerManager, anomalyAlarmMonitor, subscriberAlarmMonitor, 0,
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config);
     EXPECT_CALL(*mockLogEventFilter, setAtomIds(atomIdsList, &p)).Times(3);
@@ -479,7 +501,9 @@ TEST(StatsLogProcessorTest, InvalidConfigRemoved) {
     StatsdConfig config = MakeConfig(true);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(queue);
     UidData uidData;
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 1, /*version*/ 1, "v1", "p1");
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 2, /*version*/ 2, "v2", "p2");
@@ -493,14 +517,18 @@ TEST(StatsLogProcessorTest, InvalidConfigRemoved) {
             m, pullerManager, anomalyAlarmMonitor, subscriberAlarmMonitor, 0,
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            globalStateManager, queue);
 
-    EXPECT_CALL(*mockLogEventFilter, setAtomIds(CreateAtomIdSetDefault(), &p)).Times(1);
+    EXPECT_CALL(*mockLogEventFilter, setAtomIds(CreateAtomIdSetDefault(globalStateManager), &p))
+            .Times(1);
     // atom used by matcher defined in MakeConfig() API
     Expectation exp =
             EXPECT_CALL(*mockLogEventFilter, setAtomIds(CreateAtomIdSetFromConfig(config), &p))
                     .Times(1);
-    EXPECT_CALL(*mockLogEventFilter, setAtomIds(CreateAtomIdSetDefault(), &p)).Times(1).After(exp);
+    EXPECT_CALL(*mockLogEventFilter, setAtomIds(CreateAtomIdSetDefault(globalStateManager), &p))
+            .Times(1)
+            .After(exp);
 
     // Remove the config mConfigStats so that the Icebox starts at 0 configs.
     p.OnConfigRemoved(key);
@@ -613,7 +641,8 @@ TEST(StatsLogProcessorTest, TestActiveConfigMetricDiskWriteRead) {
     ConfigKey cfgKey3(uid, cfgId3);
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     vector<int64_t> activeConfigsBroadcast;
@@ -635,7 +664,8 @@ TEST(StatsLogProcessorTest, TestActiveConfigMetricDiskWriteRead) {
                                               activeConfigs.end());
                 return true;
             },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     // config1,config2,config3 use the same atom
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config1);
@@ -850,15 +880,18 @@ TEST(StatsLogProcessorTest, TestActiveConfigMetricDiskWriteRead) {
 
     // Assert that all 3 metrics with activation are inactive and that the ttls were properly set.
     EXPECT_FALSE(metricProducer1003->isActive());
-    const auto& activation1003 = metricProducer1003->mEventActivationMap.begin()->second;
+    const auto& activation1003 =
+            metricProducer1003->mInternalActivationState.eventActivationMap.begin()->second;
     EXPECT_EQ(100 * NS_PER_SEC, activation1003->ttl_ns);
     EXPECT_EQ(0, activation1003->start_ns);
     EXPECT_FALSE(metricProducer1005->isActive());
-    const auto& activation1005 = metricProducer1005->mEventActivationMap.begin()->second;
+    const auto& activation1005 =
+            metricProducer1005->mInternalActivationState.eventActivationMap.begin()->second;
     EXPECT_EQ(100 * NS_PER_SEC, activation1005->ttl_ns);
     EXPECT_EQ(0, activation1005->start_ns);
     EXPECT_FALSE(metricProducer1006->isActive());
-    const auto& activation1006 = metricProducer1006->mEventActivationMap.begin()->second;
+    const auto& activation1006 =
+            metricProducer1006->mInternalActivationState.eventActivationMap.begin()->second;
     EXPECT_EQ(200 * NS_PER_SEC, activation1006->ttl_ns);
     EXPECT_EQ(0, activation1006->start_ns);
 
@@ -934,7 +967,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBoot) {
     auto& metricProducer2 = *metricIt;
     EXPECT_TRUE(metricProducer2->isActive());
 
-    const auto& activation1 = metricProducer1->mEventActivationMap.begin()->second;
+    const auto& activation1 =
+            metricProducer1->mInternalActivationState.eventActivationMap.begin()->second;
     EXPECT_EQ(100 * NS_PER_SEC, activation1->ttl_ns);
     EXPECT_EQ(0, activation1->start_ns);
     EXPECT_EQ(kNotActive, activation1->state);
@@ -984,7 +1018,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBoot) {
     auto& metricProducer1002 = *metricIt;
     EXPECT_TRUE(metricProducer1002->isActive());
 
-    const auto& activation1001 = metricProducer1001->mEventActivationMap.begin()->second;
+    const auto& activation1001 =
+            metricProducer1001->mInternalActivationState.eventActivationMap.begin()->second;
     EXPECT_EQ(100 * NS_PER_SEC, activation1001->ttl_ns);
     EXPECT_EQ(0, activation1001->start_ns);
     EXPECT_EQ(kNotActive, activation1001->state);
@@ -1073,7 +1108,7 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
             break;
         }
     }
-    const auto& activation1 = metricProducer1->mEventActivationMap.at(i);
+    const auto& activation1 = metricProducer1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(100 * NS_PER_SEC, activation1->ttl_ns);
     EXPECT_EQ(0, activation1->start_ns);
     EXPECT_EQ(kNotActive, activation1->state);
@@ -1085,7 +1120,7 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
             break;
         }
     }
-    const auto& activation2 = metricProducer1->mEventActivationMap.at(i);
+    const auto& activation2 = metricProducer1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(200 * NS_PER_SEC, activation2->ttl_ns);
     EXPECT_EQ(0, activation2->start_ns);
     EXPECT_EQ(kNotActive, activation2->state);
@@ -1158,7 +1193,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
             break;
         }
     }
-    const auto& activation1001_1 = metricProducer1001->mEventActivationMap.at(i);
+    const auto& activation1001_1 =
+            metricProducer1001->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(100 * NS_PER_SEC, activation1001_1->ttl_ns);
     EXPECT_EQ(0, activation1001_1->start_ns);
     EXPECT_EQ(kNotActive, activation1001_1->state);
@@ -1171,7 +1207,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
         }
     }
 
-    const auto& activation1001_2 = metricProducer1001->mEventActivationMap.at(i);
+    const auto& activation1001_2 =
+            metricProducer1001->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(200 * NS_PER_SEC, activation1001_2->ttl_ns);
     EXPECT_EQ(0, activation1001_2->start_ns);
     EXPECT_EQ(kNotActive, activation1001_2->state);
@@ -1259,7 +1296,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
             break;
         }
     }
-    const auto& activationTimeBase3_1 = metricProducerTimeBase3_1->mEventActivationMap.at(i);
+    const auto& activationTimeBase3_1 =
+            metricProducerTimeBase3_1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(100 * NS_PER_SEC, activationTimeBase3_1->ttl_ns);
     EXPECT_EQ(0, activationTimeBase3_1->start_ns);
     EXPECT_EQ(kNotActive, activationTimeBase3_1->state);
@@ -1272,7 +1310,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
         }
     }
 
-    const auto& activationTimeBase3_2 = metricProducerTimeBase3_1->mEventActivationMap.at(i);
+    const auto& activationTimeBase3_2 =
+            metricProducerTimeBase3_1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(200 * NS_PER_SEC, activationTimeBase3_2->ttl_ns);
     EXPECT_EQ(0, activationTimeBase3_2->start_ns);
     EXPECT_EQ(kNotActive, activationTimeBase3_2->state);
@@ -1361,7 +1400,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
             break;
         }
     }
-    const auto& activationTimeBase4_1 = metricProducerTimeBase4_1->mEventActivationMap.at(i);
+    const auto& activationTimeBase4_1 =
+            metricProducerTimeBase4_1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(100 * NS_PER_SEC, activationTimeBase4_1->ttl_ns);
     EXPECT_EQ(0, activationTimeBase4_1->start_ns);
     EXPECT_EQ(kNotActive, activationTimeBase4_1->state);
@@ -1374,7 +1414,8 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivations) {
         }
     }
 
-    const auto& activationTimeBase4_2 = metricProducerTimeBase4_1->mEventActivationMap.at(i);
+    const auto& activationTimeBase4_2 =
+            metricProducerTimeBase4_1->mInternalActivationState.eventActivationMap.at(i);
     EXPECT_EQ(200 * NS_PER_SEC, activationTimeBase4_2->ttl_ns);
     EXPECT_EQ(0, activationTimeBase4_2->start_ns);
     EXPECT_EQ(kNotActive, activationTimeBase4_2->state);
@@ -1458,16 +1499,18 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivationsDifferentActi
     EXPECT_EQ(metricProducer1_2->getMetricId(), metricId2);
     EXPECT_TRUE(metricProducer1_2->isActive());
 
-    ASSERT_EQ(metricProducer1_1->mEventActivationMap.size(), 2);
-    // The key in mEventActivationMap is the index of the associated atom matcher. We assume
-    // that matchers are indexed in the order that they are added to the config.
-    const auto& activation1_1_1 = metricProducer1_1->mEventActivationMap.at(0);
+    ASSERT_EQ(metricProducer1_1->mInternalActivationState.eventActivationMap.size(), 2);
+    // The key in mInternalActivationState.eventActivationMap is the index of the associated atom
+    // matcher. We assume that matchers are indexed in the order that they are added to the config.
+    const auto& activation1_1_1 =
+            metricProducer1_1->mInternalActivationState.eventActivationMap.at(0);
     EXPECT_EQ(100 * NS_PER_SEC, activation1_1_1->ttl_ns);
     EXPECT_EQ(0, activation1_1_1->start_ns);
     EXPECT_EQ(kNotActive, activation1_1_1->state);
     EXPECT_EQ(ACTIVATE_ON_BOOT, activation1_1_1->activationType);
 
-    const auto& activation1_1_2 = metricProducer1_1->mEventActivationMap.at(1);
+    const auto& activation1_1_2 =
+            metricProducer1_1->mInternalActivationState.eventActivationMap.at(1);
     EXPECT_EQ(200 * NS_PER_SEC, activation1_1_2->ttl_ns);
     EXPECT_EQ(0, activation1_1_2->start_ns);
     EXPECT_EQ(kNotActive, activation1_1_2->state);
@@ -1524,16 +1567,18 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivationsDifferentActi
     EXPECT_EQ(metricProducer2_2->getMetricId(), metricId2);
     EXPECT_TRUE(metricProducer2_2->isActive());
 
-    ASSERT_EQ(metricProducer2_1->mEventActivationMap.size(), 2);
-    // The key in mEventActivationMap is the index of the associated atom matcher. We assume
-    // that matchers are indexed in the order that they are added to the config.
-    const auto& activation2_1_1 = metricProducer2_1->mEventActivationMap.at(0);
+    ASSERT_EQ(metricProducer2_1->mInternalActivationState.eventActivationMap.size(), 2);
+    // The key in mInternalActivationState.eventActivationMap is the index of the associated atom
+    // matcher. We assume that matchers are indexed in the order that they are added to the config.
+    const auto& activation2_1_1 =
+            metricProducer2_1->mInternalActivationState.eventActivationMap.at(0);
     EXPECT_EQ(100 * NS_PER_SEC, activation2_1_1->ttl_ns);
     EXPECT_EQ(0, activation2_1_1->start_ns);
     EXPECT_EQ(kNotActive, activation2_1_1->state);
     EXPECT_EQ(ACTIVATE_ON_BOOT, activation2_1_1->activationType);
 
-    const auto& activation2_1_2 = metricProducer2_1->mEventActivationMap.at(1);
+    const auto& activation2_1_2 =
+            metricProducer2_1->mInternalActivationState.eventActivationMap.at(1);
     EXPECT_EQ(200 * NS_PER_SEC, activation2_1_2->ttl_ns);
     EXPECT_EQ(0, activation2_1_2->start_ns);
     EXPECT_EQ(kNotActive, activation2_1_2->state);
@@ -1608,16 +1653,18 @@ TEST(StatsLogProcessorTest, TestActivationOnBootMultipleActivationsDifferentActi
     EXPECT_EQ(metricProducer3_2->getMetricId(), metricId2);
     EXPECT_TRUE(metricProducer3_2->isActive());
 
-    ASSERT_EQ(metricProducer3_1->mEventActivationMap.size(), 2);
-    // The key in mEventActivationMap is the index of the associated atom matcher. We assume
-    // that matchers are indexed in the order that they are added to the config.
-    const auto& activation3_1_1 = metricProducer3_1->mEventActivationMap.at(0);
+    ASSERT_EQ(metricProducer3_1->mInternalActivationState.eventActivationMap.size(), 2);
+    // The key in mInternalActivationState.eventActivationMap is the index of the associated atom
+    // matcher. We assume that matchers are indexed in the order that they are added to the config.
+    const auto& activation3_1_1 =
+            metricProducer3_1->mInternalActivationState.eventActivationMap.at(0);
     EXPECT_EQ(100 * NS_PER_SEC, activation3_1_1->ttl_ns);
     EXPECT_EQ(0, activation3_1_1->start_ns);
     EXPECT_EQ(kNotActive, activation3_1_1->state);
     EXPECT_EQ(ACTIVATE_ON_BOOT, activation3_1_1->activationType);
 
-    const auto& activation3_1_2 = metricProducer3_1->mEventActivationMap.at(1);
+    const auto& activation3_1_2 =
+            metricProducer3_1->mInternalActivationState.eventActivationMap.at(1);
     EXPECT_EQ(200 * NS_PER_SEC, activation3_1_2->ttl_ns);
     EXPECT_EQ(0, activation3_1_2->start_ns);
     EXPECT_EQ(kNotActive, activation3_1_2->state);
@@ -1759,7 +1806,7 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
     ASSERT_EQ(metricsManager1->mAllAtomMatchingTrackers.size(), 4);
     EXPECT_EQ(metricsManager1->mAllAtomMatchingTrackers[0]->getId(),
               metric1ActivationTrigger1->atom_matcher_id());
-    const auto& activation1 = metricProducer1->mEventActivationMap.at(0);
+    const auto& activation1 = metricProducer1->mInternalActivationState.eventActivationMap.at(0);
     EXPECT_EQ(100 * NS_PER_SEC, activation1->ttl_ns);
     EXPECT_EQ(0, activation1->start_ns);
     EXPECT_EQ(kNotActive, activation1->state);
@@ -1767,7 +1814,7 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager1->mAllAtomMatchingTrackers[1]->getId(),
               metric1ActivationTrigger2->atom_matcher_id());
-    const auto& activation2 = metricProducer1->mEventActivationMap.at(1);
+    const auto& activation2 = metricProducer1->mInternalActivationState.eventActivationMap.at(1);
     EXPECT_EQ(200 * NS_PER_SEC, activation2->ttl_ns);
     EXPECT_EQ(0, activation2->start_ns);
     EXPECT_EQ(kNotActive, activation2->state);
@@ -1775,7 +1822,7 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager1->mAllAtomMatchingTrackers[2]->getId(),
               metric2ActivationTrigger1->atom_matcher_id());
-    const auto& activation3 = metricProducer2->mEventActivationMap.at(2);
+    const auto& activation3 = metricProducer2->mInternalActivationState.eventActivationMap.at(2);
     EXPECT_EQ(100 * NS_PER_SEC, activation3->ttl_ns);
     EXPECT_EQ(0, activation3->start_ns);
     EXPECT_EQ(kNotActive, activation3->state);
@@ -1783,7 +1830,7 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager1->mAllAtomMatchingTrackers[3]->getId(),
               metric2ActivationTrigger2->atom_matcher_id());
-    const auto& activation4 = metricProducer2->mEventActivationMap.at(3);
+    const auto& activation4 = metricProducer2->mInternalActivationState.eventActivationMap.at(3);
     EXPECT_EQ(200 * NS_PER_SEC, activation4->ttl_ns);
     EXPECT_EQ(0, activation4->start_ns);
     EXPECT_EQ(kNotActive, activation4->state);
@@ -1859,7 +1906,8 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
     ASSERT_EQ(metricsManager2->mAllAtomMatchingTrackers.size(), 4);
     EXPECT_EQ(metricsManager2->mAllAtomMatchingTrackers[0]->getId(),
               metric1ActivationTrigger1->atom_matcher_id());
-    const auto& activation1001 = metricProducer1001->mEventActivationMap.at(0);
+    const auto& activation1001 =
+            metricProducer1001->mInternalActivationState.eventActivationMap.at(0);
     EXPECT_EQ(100 * NS_PER_SEC, activation1001->ttl_ns);
     EXPECT_EQ(0, activation1001->start_ns);
     EXPECT_EQ(kActiveOnBoot, activation1001->state);
@@ -1867,7 +1915,8 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager2->mAllAtomMatchingTrackers[1]->getId(),
               metric1ActivationTrigger2->atom_matcher_id());
-    const auto& activation1002 = metricProducer1001->mEventActivationMap.at(1);
+    const auto& activation1002 =
+            metricProducer1001->mInternalActivationState.eventActivationMap.at(1);
     EXPECT_EQ(200 * NS_PER_SEC, activation1002->ttl_ns);
     EXPECT_EQ(0, activation1002->start_ns);
     EXPECT_EQ(kNotActive, activation1002->state);
@@ -1875,7 +1924,8 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager2->mAllAtomMatchingTrackers[2]->getId(),
               metric2ActivationTrigger1->atom_matcher_id());
-    const auto& activation1003 = metricProducer1002->mEventActivationMap.at(2);
+    const auto& activation1003 =
+            metricProducer1002->mInternalActivationState.eventActivationMap.at(2);
     EXPECT_EQ(100 * NS_PER_SEC, activation1003->ttl_ns);
     EXPECT_EQ(0, activation1003->start_ns);
     EXPECT_EQ(kNotActive, activation1003->state);
@@ -1883,7 +1933,8 @@ TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart) {
 
     EXPECT_EQ(metricsManager2->mAllAtomMatchingTrackers[3]->getId(),
               metric2ActivationTrigger2->atom_matcher_id());
-    const auto& activation1004 = metricProducer1002->mEventActivationMap.at(3);
+    const auto& activation1004 =
+            metricProducer1002->mInternalActivationState.eventActivationMap.at(3);
     EXPECT_EQ(200 * NS_PER_SEC, activation1004->ttl_ns);
     EXPECT_EQ(2 + configAddedTimeNs, activation1004->start_ns);
     EXPECT_EQ(kActive, activation1004->state);
@@ -2214,7 +2265,8 @@ TEST_F(StatsLogProcessorTestRestricted, TestInconsistentRestrictedMetricsConfigU
     config.set_restricted_metrics_delegate_package_name("rm_package");
 
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(queue);
     UidData uidData;
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 1, /*version*/ 1, "v1", "p1");
     *uidData.add_app_info() = createApplicationInfo(/*uid*/ 2, /*version*/ 2, "v2", "p2");
@@ -2228,7 +2280,8 @@ TEST_F(StatsLogProcessorTestRestricted, TestInconsistentRestrictedMetricsConfigU
             m, pullerManager, anomalyAlarmMonitor, subscriberAlarmMonitor, 0,
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
-            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter);
+            [](const ConfigKey&, const string&, const vector<int64_t>&) {}, mockLogEventFilter,
+            sp<StateManager>::make(queue), queue);
 
     // new newConfig will be the same as config
     const LogEventFilter::AtomIdSet atomIdsList = CreateAtomIdSetFromConfig(config);
@@ -2301,9 +2354,10 @@ TEST_F(StatsLogProcessorTestRestricted, RestrictedMetricFlushIfReachMemoryLimit)
             mConfigKey);
     sp<MockRestrictedMetricsManager> metricsManager = new MockRestrictedMetricsManager(mConfigKey);
     EXPECT_CALL(*metricsManager, flushRestrictedData).Times(1);
-    EXPECT_CALL(*metricsManager, byteSize)
+    EXPECT_CALL(*metricsManager, getByteSizeInfo)
             .Times(1)
-            .WillOnce(Return(StatsdStats::kBytesPerRestrictedConfigTriggerFlush + 1));
+            .WillOnce(Return(MetricsManager::ByteSizeInfo{
+                    .totalBytes = StatsdStats::kBytesPerRestrictedConfigTriggerFlush + 1}));
 
     processor->mMetricsManagers[mConfigKey] = metricsManager;
     EXPECT_TRUE(processor->mMetricsManagers[mConfigKey]->hasRestrictedMetricsDelegate());
@@ -2317,9 +2371,10 @@ TEST_F(StatsLogProcessorTestRestricted, RestrictedMetricNotFlushIfNotReachMemory
             mConfigKey);
     sp<MockRestrictedMetricsManager> metricsManager = new MockRestrictedMetricsManager(mConfigKey);
     EXPECT_CALL(*metricsManager, flushRestrictedData).Times(0);
-    EXPECT_CALL(*metricsManager, byteSize)
+    EXPECT_CALL(*metricsManager, getByteSizeInfo)
             .Times(1)
-            .WillOnce(Return(StatsdStats::kBytesPerRestrictedConfigTriggerFlush - 1));
+            .WillOnce(Return(MetricsManager::ByteSizeInfo{
+                    .totalBytes = StatsdStats::kBytesPerRestrictedConfigTriggerFlush - 1}));
 
     processor->mMetricsManagers[mConfigKey] = metricsManager;
     EXPECT_TRUE(processor->mMetricsManagers[mConfigKey]->hasRestrictedMetricsDelegate());
@@ -2384,6 +2439,264 @@ TEST_F(StatsLogProcessorTestRestricted, NonRestrictedMetricWriteToDisk) {
                                      CONFIG_UPDATED, FAST);
 
     ASSERT_TRUE(StorageManager::hasConfigMetricsReport(mConfigKey));
+}
+
+class MockPullAtomCallback : public BnPullAtomCallback {
+public:
+    MOCK_METHOD(Status, onPullAtom,
+                (int atomTag, const shared_ptr<IPullAtomResultReceiver>& resultReceiver),
+                (override));
+};
+
+TEST(StatsLogProcessorTest, TestLogEventTriggeredPulledAlarm) {
+    int64_t baseTimeNs = getElapsedRealtimeNs();
+    int64_t configAddedTimeNs = baseTimeNs;
+    int pullTagId = 10001;
+
+    StatsdConfig config;
+    config.add_default_pull_packages("AID_ROOT");
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", pullTagId);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    auto valueMetric = config.add_value_metric();
+    valueMetric->set_id(123456);
+    valueMetric->set_what(pulledAtomMatcher.id());
+    *valueMetric->mutable_value_field() = CreateDimensions(pullTagId, {1});
+    valueMetric->set_bucket(FIVE_MINUTES);
+    int64_t bucketSizeNs = TimeUnitToBucketSizeInMillis(FIVE_MINUTES) * 1000000LL;
+
+    ConfigKey cfgKey(123, 456);
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    shared_ptr<MockPullAtomCallback> puller = SharedRefBase::make<MockPullAtomCallback>();
+
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    StatsLogProcessorOptions options;
+    options.asyncTaskQueue = queue;
+    options.pullerManager = sp<StatsPullerManager>::make(queue);
+    options.puller = puller;
+    options.pullAtomId = pullTagId;
+    options.globalStateManager = sp<StateManager>::make(queue);
+
+    sp<StatsLogProcessor> processor =
+            CreateStatsLogProcessor(baseTimeNs, configAddedTimeNs, config, cfgKey, options);
+    sp<StatsPullerManager> pullerManager = options.pullerManager;
+
+    // Sync to ensure startup pull is complete.
+    waitForAsyncThread(*queue);
+
+    int64_t nextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(nextPullTimeNs, baseTimeNs + bucketSizeNs);
+
+    // Send a LogEvent with a timestamp BEFORE the next pull time.
+    // Nothing should be pulled.
+    EXPECT_CALL(*puller, onPullAtom(_, _)).Times(0);
+    auto eventBefore =
+            CreateScreenStateChangedEvent(nextPullTimeNs - 10, android::view::DISPLAY_STATE_OFF);
+    processor->OnLogEvent(eventBefore.get(), nextPullTimeNs - 10);
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    // Send a LogEvent with a timestamp AT the next pull time.
+    // This should trigger the pull.
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    pullerManager->setClock([nextPullTimeNs]() { return nextPullTimeNs; });
+    auto eventAt = CreateScreenStateChangedEvent(nextPullTimeNs, android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(eventAt.get(), nextPullTimeNs);
+
+    waitForAsyncThread(*queue);
+
+    int64_t newNextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(newNextPullTimeNs, baseTimeNs + 2 * bucketSizeNs);
+}
+
+TEST(StatsLogProcessorTest, TestAlarmManagerTriggeredPulledAlarm) {
+    int64_t baseTimeNs = getElapsedRealtimeNs();
+    int64_t configAddedTimeNs = baseTimeNs;
+    int pullTagId = 10001;
+
+    StatsdConfig config;
+    config.add_default_pull_packages("AID_ROOT");
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", pullTagId);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    auto valueMetric = config.add_value_metric();
+    valueMetric->set_id(123456);
+    valueMetric->set_what(pulledAtomMatcher.id());
+    *valueMetric->mutable_value_field() = CreateDimensions(pullTagId, {1});
+    valueMetric->set_bucket(FIVE_MINUTES);
+    int64_t bucketSizeNs = TimeUnitToBucketSizeInMillis(FIVE_MINUTES) * 1000000LL;
+
+    ConfigKey cfgKey(123, 456);
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    shared_ptr<MockPullAtomCallback> puller = SharedRefBase::make<MockPullAtomCallback>();
+
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    StatsLogProcessorOptions options;
+    options.asyncTaskQueue = queue;
+    options.pullerManager = sp<StatsPullerManager>::make(queue);
+    options.puller = puller;
+    options.pullAtomId = pullTagId;
+    options.globalStateManager = sp<StateManager>::make(queue);
+
+    sp<StatsLogProcessor> processor =
+            CreateStatsLogProcessor(baseTimeNs, configAddedTimeNs, config, cfgKey, options);
+    sp<StatsPullerManager> pullerManager = options.pullerManager;
+
+    // Sync to ensure startup pull is complete.
+    waitForAsyncThread(*queue);
+
+    // Verify next pull time is set.
+    int64_t nextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(nextPullTimeNs, baseTimeNs + bucketSizeNs);
+
+    // 1. Trigger pull via AlarmManager firing at nextPullTimeNs.
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    pullerManager->setClock([nextPullTimeNs]() { return nextPullTimeNs; });
+    processor->informPullAlarmFired(nextPullTimeNs);
+
+    // Wait for the pull to be called on the async thread
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    int64_t newNextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(newNextPullTimeNs, baseTimeNs + 2 * bucketSizeNs);
+
+    // 2. Trigger pull via LogEvent arriving at newNextPullTimeNs.
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    pullerManager->setClock([newNextPullTimeNs]() { return newNextPullTimeNs; });
+    auto eventAt =
+            CreateScreenStateChangedEvent(newNextPullTimeNs, android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(eventAt.get(), newNextPullTimeNs);
+
+    // Wait for the pull to be called on the async thread
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    int64_t finalNextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(finalNextPullTimeNs, baseTimeNs + 3 * bucketSizeNs);
+
+    // 3. AlarmManager fires at newNextPullTimeNs (which is now in the past compared
+    // to finalNextPullTimeNs). This represents a delayed alarm firing for a bucket we
+    // already processed. It should be skipped.
+    EXPECT_CALL(*puller, onPullAtom(_, _)).Times(0);
+    processor->informPullAlarmFired(newNextPullTimeNs);
+
+    // Sync with queue to ensure no task was executed.
+    waitForAsyncThread(*queue);
+}
+
+TEST(StatsLogProcessorTest, TestNewReceiverSetsEarlierPullTime) {
+    int64_t baseTimeNs = getElapsedRealtimeNs();
+    int pullTagId = 10001;
+
+    // Config 1: 5-minute bucket
+    StatsdConfig config1;
+    config1.add_default_pull_packages("AID_ROOT");
+    auto pulledAtomMatcher1 = CreateSimpleAtomMatcher("TestMatcher1", pullTagId);
+    *config1.add_atom_matcher() = pulledAtomMatcher1;
+    auto valueMetric1 = config1.add_value_metric();
+    valueMetric1->set_id(111111);
+    valueMetric1->set_what(pulledAtomMatcher1.id());
+    *valueMetric1->mutable_value_field() = CreateDimensions(pullTagId, {1});
+    valueMetric1->set_bucket(FIVE_MINUTES);
+    int64_t bucketSize1Ns = TimeUnitToBucketSizeInMillis(FIVE_MINUTES) * 1000000LL;
+
+    ConfigKey cfgKey1(0, 456);
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    shared_ptr<MockPullAtomCallback> puller = SharedRefBase::make<MockPullAtomCallback>();
+
+    // Expect startup pull for Config 1
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    StatsLogProcessorOptions options;
+    options.asyncTaskQueue = queue;
+    options.pullerManager = sp<StatsPullerManager>::make(queue);
+    options.puller = puller;
+    options.pullAtomId = pullTagId;
+    options.globalStateManager = sp<StateManager>::make(queue);
+
+    sp<StatsLogProcessor> processor =
+            CreateStatsLogProcessor(baseTimeNs, baseTimeNs, config1, cfgKey1, options);
+
+    // Sync to ensure startup pull 1 is complete.
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    int64_t nextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(nextPullTimeNs, baseTimeNs + bucketSize1Ns);
+
+    // Config 2: 1-minute bucket (registered later)
+    int64_t config2TimeNs = baseTimeNs + 10 * NS_PER_SEC;
+    StatsdConfig config2;
+    config2.add_default_pull_packages("AID_ROOT");
+    auto pulledAtomMatcher2 = CreateSimpleAtomMatcher("TestMatcher2", pullTagId);
+    *config2.add_atom_matcher() = pulledAtomMatcher2;
+    auto valueMetric2 = config2.add_value_metric();
+    valueMetric2->set_id(222222);
+    valueMetric2->set_what(pulledAtomMatcher2.id());
+    *valueMetric2->mutable_value_field() = CreateDimensions(pullTagId, {1});
+    valueMetric2->set_bucket(ONE_MINUTE);
+    int64_t bucketSize2Ns = TimeUnitToBucketSizeInMillis(ONE_MINUTE) * 1000000LL;
+
+    ConfigKey cfgKey2(0, 789);
+
+    // Expect startup pull for Config 2
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    // Register Config 2
+    processor->OnConfigUpdated(config2TimeNs, cfgKey2, config2);
+
+    // Sync to ensure startup pull 2 is complete.
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    // New next pull time should be config2TimeNs aligned to baseTimeNs + bucketSize2Ns
+    // Since config2TimeNs (baseTimeNs + 10s) is within the first 1-minute bucket [baseTimeNs,
+    // baseTimeNs + 60s], the next pull time for Config 2 should be baseTimeNs + 60s. baseTimeNs +
+    // 60s < baseTimeNs + 300s, so the global next pull time should be baseTimeNs + 60s.
+    int64_t expectedNewNextPullTimeNs = baseTimeNs + bucketSize2Ns;
+    int64_t newNextPullTimeNs = processor->getNextPullTimeNs();
+    EXPECT_EQ(newNextPullTimeNs, expectedNewNextPullTimeNs);
+
+    // Send a LogEvent at the new next pull time.
+    // This should trigger the pull.
+    EXPECT_CALL(*puller, onPullAtom(pullTagId, _))
+            .WillOnce(Invoke(
+                    [](int, const shared_ptr<IPullAtomResultReceiver>&) { return Status::ok(); }));
+
+    options.pullerManager->setClock(
+            [expectedNewNextPullTimeNs]() { return expectedNewNextPullTimeNs; });
+    auto eventAt = CreateScreenStateChangedEvent(expectedNewNextPullTimeNs,
+                                                 android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(eventAt.get(), expectedNewNextPullTimeNs);
+
+    waitForAsyncThread(*queue);
+    testing::Mock::VerifyAndClearExpectations(puller.get());
+
+    // Next pull time should advance.
+    // For Config 2: expectedNewNextPullTimeNs + 60s = baseTimeNs + 120s.
+    // For Config 1: baseTimeNs + 300s.
+    // So global next pull time should be baseTimeNs + 120s.
+    EXPECT_EQ(processor->getNextPullTimeNs(), expectedNewNextPullTimeNs + bucketSize2Ns);
 }
 
 #else

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../metrics/metrics_test_helper.h"
+#include "src/async/AsyncTaskQueue.h"
 #include "src/stats_log_util.h"
 #include "stats_event.h"
 #include "tests/statsd_test_util.h"
@@ -49,7 +50,7 @@ using std::vector;
 using std::this_thread::sleep_for;
 
 namespace {
-int pullTagId = -12;
+int pullTagId = 10002;
 bool pullSuccess;
 vector<int64_t> values;
 int64_t pullDelayNs;
@@ -189,7 +190,8 @@ TEST_F(StatsCallbackPullerTest, RegisterAndTimeout) {
     int32_t uid = 123;
     values.push_back(value);
 
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     pullerManager->RegisterPullAtomCallback(uid, pullTagId, pullCoolDownNs, pullTimeoutNs,
                                             vector<int32_t>(), cb);
     vector<shared_ptr<LogEvent>> dataHolder;

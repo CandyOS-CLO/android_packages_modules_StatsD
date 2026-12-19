@@ -29,6 +29,7 @@
 #include "src/anomaly/AlarmMonitor.h"
 #include "src/anomaly/AlarmTracker.h"
 #include "src/anomaly/AnomalyTracker.h"
+#include "src/async/AsyncTaskQueue.h"
 #include "src/condition/ConditionTracker.h"
 #include "src/config/ConfigMetadataProvider.h"
 #include "src/external/StatsPullerManager.h"
@@ -59,8 +60,7 @@ protected:
 
     void SetUp() override;
 
-    void TearDown() override;
-
+    sp<AsyncTaskQueue> queue;
     sp<UidMap> uidMap;
     sp<StatsPullerManager> pullerManager;
     sp<AlarmMonitor> anomalyAlarmMonitor;
@@ -83,6 +83,7 @@ protected:
     std::unordered_map<int, std::vector<int>> deactivationAtomTrackerToMetricMap;
     std::vector<int> metricsWithActivation;
     std::map<int64_t, uint64_t> stateProtoHashes;
+    std::unordered_map<int64_t, uint64_t> stateMatcherHashes;
     std::set<int64_t> noReportMetricIds;
     std::unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
 };

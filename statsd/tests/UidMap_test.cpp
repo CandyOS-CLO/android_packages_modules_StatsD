@@ -27,6 +27,7 @@
 #include "guardrail/StatsdStats.h"
 #include "hash.h"
 #include "logd/LogEvent.h"
+#include "src/state/StateManager.h"
 #include "statsd_test_util.h"
 #include "statslog_statsdtest.h"
 
@@ -133,7 +134,8 @@ protected:
 
 TEST(UidMapTest, TestIsolatedUID) {
     sp<UidMap> m = new UidMap();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> subscriberAlarmMonitor;
     // Construct the processor with a no-op sendBroadcast function that does nothing.
@@ -142,18 +144,34 @@ TEST(UidMapTest, TestIsolatedUID) {
             [](const ConfigKey& key) { return true; },
             [](const int&, const vector<int64_t>&) { return true; },
             [](const ConfigKey&, const string&, const vector<int64_t>&) {},
-            std::make_shared<LogEventFilter>());
+            std::make_shared<LogEventFilter>(), sp<StateManager>::make(queue), queue);
 
     std::unique_ptr<LogEvent> addEvent = CreateIsolatedUidChangedEvent(
-            1 /*timestamp*/, 100 /*hostUid*/, 101 /*isolatedUid*/, 1 /*is_create*/);
-    EXPECT_EQ(101, m->getHostUidOrSelf(101));
+            1 /*timestamp*/, 10000 /*hostUid*/, 99001 /*isolatedUid*/, 1 /*is_create*/);
+    EXPECT_EQ(99001, m->getHostUidOrSelf(99001));
     p.OnLogEvent(addEvent.get());
-    EXPECT_EQ(100, m->getHostUidOrSelf(101));
+    EXPECT_EQ(10000, m->getHostUidOrSelf(99001));
 
     std::unique_ptr<LogEvent> removeEvent = CreateIsolatedUidChangedEvent(
-            1 /*timestamp*/, 100 /*hostUid*/, 101 /*isolatedUid*/, 0 /*is_create*/);
+            1 /*timestamp*/, 10000 /*hostUid*/, 99001 /*isolatedUid*/, 0 /*is_create*/);
     p.OnLogEvent(removeEvent.get());
-    EXPECT_EQ(101, m->getHostUidOrSelf(101));
+    EXPECT_EQ(99001, m->getHostUidOrSelf(99001));
+}
+
+TEST(UidMapTest, TestSandboxAndPccUID) {
+    sp<UidMap> m = new UidMap();
+
+    // 1. Primary App UID (returns self)
+    EXPECT_EQ(10123, m->getHostUidOrSelf(10123));
+
+    // 2. SDK Sandbox UID (10123 + 10000 = 20123 -> returns 10123)
+    EXPECT_EQ(10123, m->getHostUidOrSelf(20123));
+
+    // 3. PCC Component UID (10123 + 20000 = 30123 -> returns 10123)
+    EXPECT_EQ(10123, m->getHostUidOrSelf(30123));
+
+    // 4. Secondary User SDK Sandbox UID (110123 + 10000 = 120123 -> returns 110123)
+    EXPECT_EQ(110123, m->getHostUidOrSelf(120123));
 }
 
 TEST(UidMapTest, TestUpdateMap) {
@@ -510,32 +528,6 @@ TEST(UidMapTest, TestMemoryComputed) {
     m.appendUidMap(/* timestamp */ 4, config1, DEFAULT_OPTIONS,
                    /* str_set */ nullptr, &proto);
     EXPECT_TRUE(m.mBytesUsed < prevBytes);
-}
-
-TEST(UidMapTest, TestMemoryGuardrail) {
-    UidMap m;
-    string buf;
-
-    ConfigKey config1(1, StringToId("config1"));
-    m.OnConfigUpdated(config1);
-
-    size_t startBytes = m.mBytesUsed;
-    UidData uidData;
-    for (int i = 0; i < 100; i++) {
-        buf = "EXTREMELY_LONG_STRING_FOR_APP_TO_WASTE_MEMORY." + to_string(i);
-        *uidData.add_app_info() = createApplicationInfo(/*uid*/ 1, /*version*/ 1, "v1", buf);
-    }
-    m.updateMap(1 /* timestamp */, uidData);
-
-    m.updateApp(3, "EXTREMELY_LONG_STRING_FOR_APP_TO_WASTE_MEMORY.0", 1000, 2, "v2", "",
-                /* certificateHash */ {});
-    ASSERT_EQ(1U, m.mChanges.size());
-
-    // Now force deletion by limiting the memory to hold one delta change.
-    m.maxBytesOverride = 120; // Since the app string alone requires >45 characters.
-    m.updateApp(5, "EXTREMELY_LONG_STRING_FOR_APP_TO_WASTE_MEMORY.0", 1000, 4, "v4", "",
-                /* certificateHash */ {});
-    ASSERT_EQ(1U, m.mChanges.size());
 }
 
 namespace {
@@ -1067,7 +1059,8 @@ TEST(UidMapTest, TestUsedUidsE2e) {
 }
 
 TEST(UidMapTest, TestUsedUidsFromMetricE2e) {
-    const int ATOM_1 = 1, ATOM_2 = 2, ATOM_3 = 3, ATOM_4 = 4, ATOM_5 = 10001, ATOM_6 = 6;
+    const int ATOM_1 = 1, ATOM_2 = 2, ATOM_3 = 3, ATOM_4 = 4, ATOM_5 = 10001, ATOM_6 = 6,
+              ATOM_7 = 7, ATOM_8 = 8;
     StatsdConfig config;
     config.mutable_statsd_config_options()->set_omit_unused_uids_in_uidmap(true);
     config.add_default_pull_packages("AID_ROOT");  // Fake puller is registered with root.
@@ -1091,6 +1084,10 @@ TEST(UidMapTest, TestUsedUidsFromMetricE2e) {
     *config.add_atom_matcher() = valueMatcher;
     AtomMatcher kllMatcher = CreateSimpleAtomMatcher("M6", ATOM_6);
     *config.add_atom_matcher() = kllMatcher;
+    AtomMatcher journeyStartMatcher = CreateSimpleAtomMatcher("M7_START", ATOM_7);
+    *config.add_atom_matcher() = journeyStartMatcher;
+    AtomMatcher journeyEndMatcher = CreateSimpleAtomMatcher("M8_END", ATOM_8);
+    *config.add_atom_matcher() = journeyEndMatcher;
 
     Predicate predicate;
     predicate.set_id(StringToId("P1"));
@@ -1126,13 +1123,26 @@ TEST(UidMapTest, TestUsedUidsFromMetricE2e) {
     *kllMetric.mutable_uid_fields() = CreateDimensions(ATOM_6, {1});
     *config.add_kll_metric() = kllMetric;
 
+    JourneyMetric journeyMetric;
+    journeyMetric.set_id(StringToId("JOURNEY"));
+    journeyMetric.mutable_start()->set_matcher_id(journeyStartMatcher.id());
+    *journeyMetric.mutable_start()->mutable_uid_fields() = CreateDimensions(ATOM_7, {1});
+    journeyMetric.mutable_start()->mutable_output_filter()->set_include_all(true);
+
+    JourneyLinkedEvent* journeyEnd = journeyMetric.mutable_end();
+    journeyEnd->set_matcher_id(journeyEndMatcher.id());
+    *journeyEnd->mutable_uid_fields() = CreateDimensions(ATOM_8, {2});
+    journeyEnd->mutable_output_filter()->set_include_all(true);
+    *config.add_journey_metric() = journeyMetric;
+
     int64_t startTimeNs = getElapsedRealtimeNs();
     sp<UidMap> uidMap = new UidMap();
     const int UID_1 = 11, UID_2 = 12, UID_3 = 13, UID_4 = 14, UID_5 = 15, UID_6 = 16, UID_7 = 17,
-              UID_8 = 18, UID_9 = 19;
+              UID_8 = 18, UID_9 = 19, UID_10 = 20, UID_11 = 21;
     int extraUids = 10;  // Extra uids in the uid map that aren't referenced in the metric report.
     int extraUidStart = 1000;
-    vector<int> uids = {UID_1, UID_2, UID_3, UID_4, UID_5, UID_6, UID_7, UID_8, UID_9};
+    vector<int> uids = {UID_1, UID_2, UID_3, UID_4,  UID_5, UID_6,
+                        UID_7, UID_8, UID_9, UID_10, UID_11};
     int numUids = extraUids + uids.size();
     for (int i = 0; i < extraUids; i++) {
         uids.push_back(extraUidStart + i);
@@ -1185,6 +1195,8 @@ TEST(UidMapTest, TestUsedUidsFromMetricE2e) {
     events.push_back(CreateTwoValueLogEvent(ATOM_3, startTimeNs + 18, UID_5, 1));  // stop
     events.push_back(CreateTwoValueLogEvent(ATOM_4, startTimeNs + 20, UID_6, UID_7));
     events.push_back(CreateTwoValueLogEvent(ATOM_6, startTimeNs + 22, UID_9, 0));
+    events.push_back(CreateTwoValueLogEvent(ATOM_7, startTimeNs + 24, UID_10, 0));
+    events.push_back(CreateTwoValueLogEvent(ATOM_8, startTimeNs + 26, UID_10, UID_11));
 
     events.push_back(CreateTwoValueLogEvent(ATOM_2, startTimeNs + bucketSizeNs + 10, UID_4, 0));
 
@@ -1210,7 +1222,7 @@ TEST(UidMapTest, TestUsedUidsFromMetricE2e) {
                       [&actualUsedUids](const PackageInfo& p) { actualUsedUids.insert(p.uid()); });
 
         EXPECT_THAT(actualUsedUids, UnorderedElementsAre(UID_1, UID_2, UID_3, UID_4, UID_5, UID_6,
-                                                         UID_7, UID_8, UID_9));
+                                                         UID_7, UID_8, UID_9, UID_10, UID_11));
     }
 
     // Verify the set is cleared and only contains the correct ids on the next dump.

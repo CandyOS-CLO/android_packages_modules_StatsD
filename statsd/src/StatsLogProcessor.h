@@ -20,8 +20,10 @@
 #include <gtest/gtest_prod.h>
 
 #include <atomic>
+#include <thread>
 #include <unordered_map>
 
+#include "async/AsyncTaskQueue.h"
 #include "config/ConfigListener.h"
 #include "external/StatsPullerManager.h"
 #include "logd/LogEvent.h"
@@ -31,6 +33,7 @@
 #include "socket/AtomsInUseChangeListener.h"
 #include "src/statsd_config.pb.h"
 #include "src/statsd_metadata.pb.h"
+#include "state/StateManager.h"
 
 namespace android {
 namespace os {
@@ -47,9 +50,12 @@ public:
                     sendActivationBroadcast,
             const std::function<void(const ConfigKey&, const std::string&,
                                      const std::vector<int64_t>&)>& sendRestrictedMetricsBroadcast,
-            const std::shared_ptr<AtomsInUseChangeListener>& atomsInUseChangeListener);
+            const std::shared_ptr<AtomsInUseChangeListener>& atomsInUseChangeListener,
+            const sp<StateManager>& globalStateManager, const sp<AsyncTaskQueue>& asyncTaskQueue);
 
     virtual ~StatsLogProcessor();
+
+    void onFirstRef() override;
 
     void OnLogEvent(LogEvent* event);
 
@@ -58,9 +64,10 @@ public:
     // For testing only.
     void OnConfigUpdated(const int64_t timestampNs, const ConfigKey& key,
                          const StatsdConfig& config, bool modularUpdate = true);
+
     void OnConfigRemoved(const ConfigKey& key);
 
-    size_t GetMetricsSize(const ConfigKey& key) const;
+    MetricsManager::ByteSizeInfo GetMetricsSize(const ConfigKey& key) const;
 
     void GetActiveConfigs(const int uid, std::vector<int64_t>& outActiveConfigs);
 
@@ -142,7 +149,21 @@ public:
         return mUidMap;
     }
 
+    inline sp<AsyncTaskQueue> getAsyncTaskQueue() const {
+        return mAsyncTaskQueue;
+    }
+
+    inline int64_t getNextPullTimeNs() const {
+        std::lock_guard lock(mPullAlarmMutex);
+        return mNextPullTimeNs;
+    }
+
     void dumpStates(int outFd, bool verbose) const;
+
+    // Same as informPullAlarmFired without the mLastTriggeredPullTimeNs check.
+    // It also passes the timestamp directly to StatsPullerManager, which production code should not
+    // do. Should only be used for testing.
+    void forcePullAlarmFired(const int64_t timestampNs);
 
     void informPullAlarmFired(const int64_t timestampNs);
 
@@ -226,12 +247,16 @@ private:
 
     const std::shared_ptr<AtomsInUseChangeListener> mAtomsInUseChangeListener;
 
+    const sp<StateManager> mGlobalStateManager;
+
     void OnLogEvent(LogEvent* event, int64_t elapsedRealtimeNs);
 
     void resetIfConfigTtlExpiredLocked(const int64_t eventTimeNs);
 
     void OnConfigUpdatedLocked(const int64_t currentTimestampNs, const ConfigKey& key,
                                const StatsdConfig& config, bool modularUpdate);
+
+    void OnConfigRemovedLocked(const ConfigKey& key);
 
     void GetActiveConfigsLocked(const int uid, std::vector<int64_t>& outActiveConfigs);
 
@@ -354,6 +379,21 @@ private:
                        const std::vector<int64_t>& restrictedMetricIds)>
             mSendRestrictedMetricsBroadcast;
 
+    void OnConfigUpdatedAsync(const int64_t timestampNs, int64_t wallClockNs, const ConfigKey& key,
+                              const StatsdConfig& config, bool modularUpdate);
+
+    void OnConfigRemovedAsync(const ConfigKey& key);
+
+    void waitForAsyncQueueAndDumpReport(const ConfigKey& key, int64_t dumpTimeNs,
+                                        int64_t wallClockNs,
+                                        const bool include_current_partial_bucket,
+                                        const bool erase_data,
+                                        const DumpReportReason dumpReportReason,
+                                        const DumpLatency dumpLatency,
+                                        std::vector<uint8_t>* outData);
+
+    void forcePullAlarmFiredLocked(const int64_t timestampNs);
+
     const int64_t mTimeBaseNs;
 
     // Largest timestamp of the events that we have processed.
@@ -375,7 +415,30 @@ private:
     // The time for the next anomaly alarm for alerts.
     int64_t mNextAnomalyAlarmTime = 0;
 
+    // Mutex for the pull alarm.
+    // Lock hierarchy: mMetricsMutex -> StatsPullerManager::mLock -> mPullAlarmMutex.
+    // NEVER acquire StatsPullerManager::mLock or mMetricsMutex while holding mPullAlarmMutex.
+    mutable std::mutex mPullAlarmMutex;
+
+    // The time for the next pulled alarm.
+    int64_t mNextPullTimeNs = StatsPullerManager::NO_ALARM_UPDATE;
+
+    // The last pulled alarm time that was triggered.
+    int64_t mLastTriggeredPullTimeNs = 0;
+
+    void updateNextPullTime(int64_t nextPullTimeNs);
+
     std::atomic_bool mPrintAllLogs = false;
+
+    std::unique_ptr<std::thread> mAsyncEventReaderThread;
+
+    sp<AsyncTaskQueue> mAsyncTaskQueue;
+
+    std::atomic_bool mIsStopRequested = false;
+
+    void processAsyncEvents();
+
+    void stopProcessingAsyncEvents();
 
     StatsdStats::QueueOverflowAtomsStatsMap mQueueOverflowAtomsStats;
 
@@ -398,6 +461,9 @@ private:
     FRIEND_TEST(StatsLogProcessorTest, TestEmptyConfigHasNoUidMap);
     FRIEND_TEST(StatsLogProcessorTest, TestReportIncludesSubConfig);
     FRIEND_TEST(StatsLogProcessorTest, TestPullUidProviderSetOnConfigUpdate);
+    FRIEND_TEST(StatsLogProcessorTest, TestLogEventTriggeredPulledAlarm);
+    FRIEND_TEST(StatsLogProcessorTest, TestAlarmManagerTriggeredPulledAlarm);
+    FRIEND_TEST(StatsLogProcessorTest, TestNewReceiverSetsEarlierPullTime);
     FRIEND_TEST(StatsLogProcessorTestRestricted, TestInconsistentRestrictedMetricsConfigUpdate);
     FRIEND_TEST(StatsLogProcessorTestRestricted, TestRestrictedLogEventPassed);
     FRIEND_TEST(StatsLogProcessorTestRestricted, TestRestrictedLogEventNotPassed);
@@ -466,6 +532,11 @@ private:
     FRIEND_TEST(ConfigUpdateE2eTest, TestGaugeMetric);
     FRIEND_TEST(ConfigUpdateE2eTest, TestValueMetric);
     FRIEND_TEST(ConfigUpdateE2eTest, TestAnomalyDurationMetric);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetric);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricWithEventLink);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricPreserveRequiredAndExcluded);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricReplaceRequiredAndExcluded);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricPreserveOutputFilter);
     FRIEND_TEST(ConfigUpdateE2eAbTest, TestHashStrings);
     FRIEND_TEST(ConfigUpdateE2eAbTest, TestUidMapVersionStringInstaller);
     FRIEND_TEST(ConfigUpdateE2eAbTest, TestConfigTtl);
@@ -498,9 +569,13 @@ private:
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithTriggerAndCondition);
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithMapAndTrigger);
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithPrimaryFieldsAndTrigger);
+    FRIEND_TEST(GaugeMetricE2ePulledTest, TestConditionChangeToTrueSamplePulledEvents_Async);
 
+    FRIEND_TEST(ValueMetricE2eTest, TestAsyncPullWithPendingTasks);
+    FRIEND_TEST(ValueMetricE2eTest, TestConcurrentStateUpdateAndPull);
     FRIEND_TEST(ValueMetricE2eTest, TestInitialConditionChanges);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents);
+    FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_Async);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_LateAlarm);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_WithActivation);
     FRIEND_TEST(ValueMetricE2eTest, TestInitWithSlicedState);
@@ -522,6 +597,8 @@ private:
     FRIEND_TEST(StringReplaceE2eTest, TestMultipleMatchersForAtom);
 
     FRIEND_TEST(DataCorruptionTest, TestStateLostFromQueueOverflowPropagation);
+
+    FRIEND_TEST(ScopedStateE2eTest, TestScopedState);
 };
 
 }  // namespace statsd

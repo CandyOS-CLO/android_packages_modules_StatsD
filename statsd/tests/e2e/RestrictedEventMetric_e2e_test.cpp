@@ -19,14 +19,15 @@
 
 #include <vector>
 
+#include "StatsLogProcessor.h"
 #include "flags/FlagProvider.h"
-#include "src/StatsLogProcessor.h"
-#include "src/state/StateTracker.h"
-#include "src/stats_log_util.h"
-#include "src/storage/StorageManager.h"
-#include "src/utils/RestrictedPolicyManager.h"
+#include "state/StateTracker.h"
 #include "stats_annotations.h"
+#include "stats_log_util.h"
+#include "storage/StorageManager.h"
 #include "tests/statsd_test_util.h"
+#include "utils/DbUtils.h"
+#include "utils/RestrictedPolicyManager.h"
 
 namespace android {
 namespace os {
@@ -689,6 +690,8 @@ TEST_F(RestrictedEventMetricE2eTest, TestModularConfigUpdateNewRestrictedDelegat
     EXPECT_TRUE(reports.ParseFromArray(&buffer[0], buffer.size()));
     ASSERT_EQ(reports.reports_size(), 0);
 
+    processor->WriteDataToDisk(CONFIG_UPDATED, FAST, dumpTimeNs, getWallClockNs());
+
     //  Assert the config update was not modular and a RestrictedEventMetricProducer was created.
     std::stringstream query;
     query << "SELECT * FROM metric_" << dbutils::reformatMetricId(restrictedMetricId);
@@ -696,7 +699,8 @@ TEST_F(RestrictedEventMetricE2eTest, TestModularConfigUpdateNewRestrictedDelegat
     std::vector<int32_t> columnTypes;
     std::vector<string> columnNames;
     std::vector<std::vector<std::string>> rows;
-    EXPECT_TRUE(dbutils::query(configKey, query.str(), rows, columnTypes, columnNames, err));
+    EXPECT_TRUE(dbutils::query(configKey, query.str(), rows, columnTypes, columnNames, err))
+            << "Error: " << err;
     EXPECT_EQ(rows.size(), 1);
     EXPECT_THAT(rows[0],
                 ElementsAre(to_string(atomTag), to_string(configAddedTimeNs + 2 * NS_PER_SEC),

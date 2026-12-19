@@ -61,6 +61,8 @@ cc_defaults {
         "src/anomaly/AnomalyTracker.cpp",
         "src/anomaly/DurationAnomalyTracker.cpp",
         "src/anomaly/subscriber_util.cpp",
+        "src/async/AsyncTaskQueue.cpp",
+        "src/async/AsyncTask.cpp",
         "src/condition/CombinationConditionTracker.cpp",
         "src/condition/condition_util.cpp",
         "src/condition/ConditionWizard.cpp",
@@ -100,6 +102,7 @@ cc_defaults {
         "src/metrics/GaugeMetricProducer.cpp",
         "src/metrics/HistogramValue.cpp",
         "src/metrics/KllMetricProducer.cpp",
+        "src/metrics/JourneyMetricProducer.cpp",
         "src/metrics/MetricProducer.cpp",
         "src/metrics/MetricsManager.cpp",
         "src/metrics/NumericValue.cpp",
@@ -123,6 +126,7 @@ cc_defaults {
         "src/stats_log_util.cpp",
         "src/stats_policy_config.proto",
         "src/statscompanion_util.cpp",
+        "src/suspend/SuspendCallback.cpp",
         "src/statsd_config.proto",
         "src/statsd_metadata.proto",
         "src/StatsLogProcessor.cpp",
@@ -133,9 +137,11 @@ cc_defaults {
         "src/uid_data.proto",
         "src/utils/DbUtils.cpp",
         "src/utils/MultiConditionTrigger.cpp",
+        "src/utils/TriggerPerfetto.cpp",
         "src/utils/RateLimitedAsyncTrigger.cpp",
         "src/utils/Regex.cpp",
         "src/utils/RestrictedPolicyManager.cpp",
+        "src/utils/ScopedLogEventTimeLogger.cpp",
         "src/utils/ShardOffsetProvider.cpp",
     ],
 
@@ -144,6 +150,7 @@ cc_defaults {
     ],
 
     static_libs: [
+        "android.system.suspend.control-V1-ndk",
         "libbase",
         "libcutils",
         "libkll",
@@ -170,7 +177,7 @@ cc_defaults {
         "libgtest_prod_headers",
         "libstatsd_shared_headers",
     ],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
 }
 
 genrule {
@@ -211,7 +218,7 @@ cc_library_static {
     generated_headers: ["statslog_statsd.h"],
     export_generated_headers: ["statslog_statsd.h"],
     apex_available: ["com.android.os.statsd"],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
     shared_libs: [
         "libstatssocket",
         "libstatspull",
@@ -255,7 +262,7 @@ cc_binary {
         "test_com.android.os.statsd",
     ],
     runtime_libs: ["libuprobestats_client"],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
 }
 
 cc_defaults {
@@ -360,10 +367,13 @@ cc_test {
         "tests/e2e/ConfigUpdate_e2e_ab_test.cpp",
         "tests/e2e/ConfigUpdate_e2e_test.cpp",
         "tests/e2e/CountMetric_e2e_test.cpp",
+        "tests/e2e/StateFilter_e2e_test.cpp",
         "tests/e2e/DurationMetric_e2e_test.cpp",
         "tests/e2e/GaugeMetric_e2e_pull_test.cpp",
+        "tests/e2e/JourneyMetric_e2e_test.cpp",
         "tests/e2e/MetricActivation_e2e_test.cpp",
         "tests/e2e/PartialBucket_e2e_test.cpp",
+        "tests/e2e/ScopedState_e2e_test.cpp",
         "tests/e2e/ValueMetric_pull_e2e_test.cpp",
         "tests/e2e/WakelockDuration_e2e_test.cpp",
         "tests/external/puller_util_test.cpp",
@@ -376,6 +386,7 @@ cc_test {
         "tests/metrics/EventMetricProducer_test.cpp",
         "tests/metrics/GaugeMetricProducer_test.cpp",
         "tests/metrics/KllMetricProducer_test.cpp",
+        "tests/metrics/JourneyMetricProducer_test.cpp",
         "tests/metrics/MaxDurationTracker_test.cpp",
         "tests/metrics/NumericValueMetricProducer_test.cpp",
         "tests/metrics/OringDurationTracker_test.cpp",
@@ -383,6 +394,7 @@ cc_test {
         "tests/MetricsManager_test.cpp",
         "tests/metrics/parsing_utils/config_update_utils_test.cpp",
         "tests/metrics/parsing_utils/metrics_manager_util_test.cpp",
+        "tests/state/StateManager_test.cpp",
         "tests/state/StateTracker_test.cpp",
         "tests/StatsLogProcessor_test.cpp",
         "tests/UidMap_test.cpp",
@@ -392,9 +404,11 @@ cc_test {
         "tests/AlarmMonitor_test.cpp",
         "tests/anomaly/AlarmTracker_test.cpp",
         "tests/anomaly/AnomalyTracker_test.cpp",
+        "tests/async/AsyncTaskQueue_test.cpp",
         "tests/AtomIdSetManager_test.cpp",
         "tests/condition/CombinationConditionTracker_test.cpp",
         "tests/condition/ConditionTimer_test.cpp",
+        "tests/condition/ConditionWizard_test.cpp",
         "tests/condition/SimpleConditionTracker_test.cpp",
         "tests/ConfigManager_test.cpp",
         "tests/DataCorruptionReason_test.cpp",
@@ -406,16 +420,19 @@ cc_test {
         "tests/e2e/ConfigUpdate_e2e_ab_test.cpp",
         "tests/e2e/ConfigUpdate_e2e_test.cpp",
         "tests/e2e/CountMetric_e2e_test.cpp",
+        "tests/e2e/StateFilter_e2e_test.cpp",
         "tests/e2e/DurationMetric_e2e_test.cpp",
         "tests/e2e/EventMetric_e2e_test.cpp",
         "tests/e2e/GaugeMetric_e2e_pull_test.cpp",
         "tests/e2e/GaugeMetric_e2e_push_test.cpp",
+        "tests/e2e/JourneyMetric_e2e_test.cpp",
         "tests/e2e/KllMetric_e2e_test.cpp",
         "tests/e2e/MetricActivation_e2e_test.cpp",
         "tests/e2e/MetricConditionLink_e2e_test.cpp",
         "tests/e2e/PartialBucket_e2e_test.cpp",
         "tests/e2e/RestrictedConfig_e2e_test.cpp",
         "tests/e2e/RestrictedEventMetric_e2e_test.cpp",
+        "tests/e2e/ScopedState_e2e_test.cpp",
         "tests/e2e/StringReplace_e2e_test.cpp",
         "tests/e2e/ValueMetric_histogram_e2e_test.cpp",
         "tests/e2e/ValueMetric_pull_e2e_test.cpp",
@@ -424,6 +441,7 @@ cc_test {
         "tests/external/StatsCallbackPuller_test.cpp",
         "tests/external/StatsPuller_test.cpp",
         "tests/external/StatsPullerManager_test.cpp",
+        "tests/external/Uprobestats_test.cpp",
         "tests/FieldValue_test.cpp",
         "tests/flags/FlagProvider_test.cpp",
         "tests/guardrail/StatsdStats_test.cpp",
@@ -440,6 +458,7 @@ cc_test {
         "tests/metrics/GaugeMetricProducer_test.cpp",
         "tests/metrics/HistogramValue_test.cpp",
         "tests/metrics/KllMetricProducer_test.cpp",
+        "tests/metrics/JourneyMetricProducer_test.cpp",
         "tests/metrics/MaxDurationTracker_test.cpp",
         "tests/metrics/NumericValueMetricProducer_test.cpp",
         "tests/metrics/OringDurationTracker_test.cpp",
@@ -453,6 +472,7 @@ cc_test {
         "tests/socket/AtomsInUseListProducer_test.cpp",
         "tests/socket/SocketListener_test.cpp",
         "tests/socket/SocketLogEventControl_test.cpp",
+        "tests/state/StateManager_test.cpp",
         "tests/state/StateTracker_test.cpp",
         "tests/statsd_test_util_test.cpp",
         "tests/StatsLogProcessor_test.cpp",
@@ -462,7 +482,9 @@ cc_test {
         "tests/UidMap_test.cpp",
         "tests/utils/DbUtils_test.cpp",
         "tests/utils/MultiConditionTrigger_test.cpp",
+        "tests/utils/TriggerPerfetto_test.cpp",
         "tests/utils/RateLimitedAsyncTrigger_test.cpp",
+        "tests/utils/ScopedLogEventTimeLogger_test.cpp",
     ],
 
     static_libs: [
@@ -470,7 +492,7 @@ cc_test {
         "libstats_test_utils",
     ],
 
-    min_sdk_version: "30",
+    min_sdk_version: "31",
 }
 
 //#############################
@@ -488,6 +510,7 @@ cc_benchmark {
         "benchmark/filter_value_benchmark.cpp",
         "benchmark/get_dimensions_for_condition_benchmark.cpp",
         "benchmark/hello_world_benchmark.cpp",
+        "benchmark/kll_metric_benchmark.cpp",
         "benchmark/log_event_benchmark.cpp",
         "benchmark/loss_info_container_benchmark.cpp",
         "benchmark/main.cpp",
@@ -603,18 +626,10 @@ filegroup {
     ],
 }
 
-cc_fuzz {
-    name: "statsd_service_fuzzer",
+cc_defaults {
+    name: "statsd_fuzzer_defaults",
     defaults: [
         "statsd_defaults",
-        "service_fuzzer_defaults",
-        "fuzzer_disable_leaks",
-    ],
-    srcs: [
-        "fuzzers/statsd_service_fuzzer.cpp",
-    ],
-    shared_libs: [
-        "libvndksupport",
     ],
     cflags: [
         "-Wall",
@@ -623,10 +638,8 @@ cc_fuzz {
         "-Wno-unused-parameter",
     ],
     fuzz_config: {
-        triage_assignee: "waghpawan@google.com",
         cc: [
             "singhtejinder@google.com",
-            "sharaienko@google.com",
         ],
         vector: "local_no_privileges_required",
         service_privilege: "privileged",
@@ -640,33 +653,28 @@ cc_fuzz {
 }
 
 cc_fuzz {
+    name: "statsd_service_fuzzer",
+    defaults: [
+        "statsd_fuzzer_defaults",
+        "service_fuzzer_defaults",
+        "fuzzer_disable_leaks",
+    ],
+    srcs: [
+        "fuzzers/statsd_service_fuzzer.cpp",
+    ],
+    shared_libs: [
+        "libvndksupport",
+    ],
+}
+
+cc_fuzz {
     name: "statsd_fuzzer",
     defaults: [
-        "statsd_defaults",
+        "statsd_fuzzer_defaults",
     ],
     srcs: [
         "fuzzers/statsd_socket_data_fuzzer.cpp",
     ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-Wno-unused-parameter",
-    ],
-    fuzz_config: {
-        cc: [
-            "singhtejinder@google.com",
-            "sharaienko@google.com",
-        ],
-        vector: "local_no_privileges_required",
-        service_privilege: "privileged",
-        users: "multi_user",
-        fuzzed_code_usage: "shipped",
-    },
-    proto: {
-        type: "lite",
-        static: true,
-    },
 }
 
 // Filegroup for subscription protos.

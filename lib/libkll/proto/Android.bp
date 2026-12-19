@@ -31,10 +31,11 @@ cc_library_static {
         export_proto_headers: true,
         type: "lite",
         canonical_path_from_root: false,
+        local_include_dirs: ["."],
     },
     apex_available: [
         "com.android.os.statsd",
         "//apex_available:platform",
     ],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
 }

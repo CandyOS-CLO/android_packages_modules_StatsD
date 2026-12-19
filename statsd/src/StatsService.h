@@ -34,8 +34,10 @@
 #include "logd/LogEventQueue.h"
 #include "packages/UidMap.h"
 #include "shell/ShellSubscriber.h"
+#include "socket/LogEventFilter.h"
 #include "socket/SocketLogEventControl.h"
 #include "statscompanion_util.h"
+#include "suspend/SuspendCallback.h"
 #include "utils/MultiConditionTrigger.h"
 
 using namespace android;
@@ -427,6 +429,8 @@ private:
      */
     void onStatsdInitCompletedHandlerTermination();
 
+    void setLoggingControlEnabled(bool enabled);
+
     std::atomic_bool mPrintAllLogs = false;
 
     std::atomic_bool mIsStopRequested = false;
@@ -495,7 +499,9 @@ private:
     std::shared_ptr<LogEventFilter> mLogEventFilter;
     std::shared_ptr<SocketLogEventControl> mSocketLogEventControl;
 
-    std::atomic_bool mLoggingControlDisabled = false;
+    std::atomic_bool mLoggingControlEnabled = true;
+
+    std::shared_ptr<SuspendCallback> mSuspendCallback;
 
     friend class StatsServiceConfigTest;
     friend class RestrictedConfigE2ETest;

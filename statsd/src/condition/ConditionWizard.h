@@ -16,6 +16,7 @@
 
 #ifndef CONDITION_WIZARD_H
 #define CONDITION_WIZARD_H
+#include <utils/LightRefBase.h>
 
 #include "ConditionTracker.h"
 #include "condition_util.h"
@@ -26,13 +27,13 @@ namespace os {
 namespace statsd {
 
 // Held by MetricProducer, to query a condition state with input defined in MetricConditionLink.
-class ConditionWizard : public virtual RefBase {
+class ConditionWizard : public LightRefBase<ConditionWizard> {
 public:
-    ConditionWizard(){};  // for testing
+    ConditionWizard() {};  // for testing
     explicit ConditionWizard(std::vector<sp<ConditionTracker>>& conditionTrackers)
-        : mAllConditions(conditionTrackers){};
+        : mAllConditions(conditionTrackers) {};
 
-    virtual ~ConditionWizard(){};
+    virtual ~ConditionWizard() {};
 
     // Query condition state, for a ConditionTracker at [conditionIndex], with [conditionParameters]
     // [conditionParameters] mapping from condition name to the HashableDimensionKey to query the
@@ -42,8 +43,12 @@ public:
     virtual ConditionState query(const int conditionIndex, const ConditionKey& conditionParameters,
                                  const bool isPartialLink);
 
-    virtual const std::set<HashableDimensionKey>* getChangedToTrueDimensions(const int index) const;
-    virtual const std::set<HashableDimensionKey>* getChangedToFalseDimensions(
+    virtual ConditionState query(const int conditionIndex, const ConditionKey& conditionParameters,
+                                 const bool isPartialLink, const int64_t timestampNs);
+
+    virtual std::optional<std::set<HashableDimensionKey>> getChangedToTrueDimensions(
+            const int index) const;
+    virtual std::optional<std::set<HashableDimensionKey>> getChangedToFalseDimensions(
             const int index) const;
     bool equalOutputDimensions(const int index, const std::vector<Matcher>& dimensions) const;
 
@@ -54,9 +59,14 @@ public:
         return mAllConditions[index]->getUnSlicedPartConditionState();
     }
 
-    const std::map<HashableDimensionKey, int>* getSlicedDimensionMap(const int index) const {
+    std::optional<std::map<HashableDimensionKey, int>> getSlicedDimensionMap(
+            const int index) const {
         return mAllConditions[index]->getSlicedDimensionMap(mAllConditions);
     }
+
+    void createTimestampedCondition(const int index, const int64_t timestampNs);
+
+    void releaseTimestampedCondition(const int index, const int64_t timestampNs);
 
 private:
     std::vector<sp<ConditionTracker>> mAllConditions;

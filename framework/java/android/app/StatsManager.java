@@ -21,6 +21,7 @@ import static android.Manifest.permission.READ_RESTRICTED_STATS;
 import static android.provider.DeviceConfig.NAMESPACE_STATSD_JAVA;
 
 import android.annotation.CallbackExecutor;
+import android.annotation.Hide;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.annotation.RequiresPermission;
@@ -47,7 +48,6 @@ import androidx.annotation.RequiresApi;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.modules.utils.build.SdkLevel;
-import com.android.os.statsd.flags.Flags;
 
 import java.io.DataInputStream;
 import java.io.FileInputStream;
@@ -58,11 +58,10 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * API for statsd clients to send configurations and retrieve data.
- *
- * @hide
  */
 @SystemApi
 public final class StatsManager {
@@ -136,21 +135,16 @@ public final class StatsManager {
      **/
     public static final int PULL_SKIP = 1;
 
-    /**
-     * @hide
-     **/
+    @Hide
     @VisibleForTesting public static final long DEFAULT_COOL_DOWN_MILLIS = 1_000L; // 1 second.
 
-    /**
-     * @hide
-     **/
+    @Hide
     @VisibleForTesting public static final long DEFAULT_TIMEOUT_MILLIS = 1_500L; // 1.5 seconds.
 
     /**
      * Constructor for StatsManagerClient.
-     *
-     * @hide
      */
+    @Hide
     public StatsManager(Context context) {
         mContext = context;
     }
@@ -171,7 +165,7 @@ public final class StatsManager {
         synchronized (sLock) {
             try {
                 IStatsManagerService service = getIStatsManagerServiceLocked();
-                if (Flags.addConfigFd() && config.length >= ADD_CONFIG_FD_THRESHOLD_BYTES) {
+                if (config.length >= ADD_CONFIG_FD_THRESHOLD_BYTES) {
                     addConfigurationWithFd(service, configKey, config, mContext.getOpPackageName());
                 } else {
                     // can throw IllegalArgumentException
@@ -706,31 +700,54 @@ public final class StatsManager {
         public void onPullAtom(int atomTag, IPullAtomResultReceiver resultReceiver) {
             final long token = Binder.clearCallingIdentity();
             try {
-                mExecutor.execute(() -> {
-                    List<StatsEvent> data = new ArrayList<>();
-                    int successInt = mCallback.onPullAtom(atomTag, data);
-                    boolean success = successInt == PULL_SUCCESS;
-                    StatsEventParcel[] parcels = new StatsEventParcel[data.size()];
-                    for (int i = 0; i < data.size(); i++) {
-                        parcels[i] = new StatsEventParcel();
-                        parcels[i].buffer = data.get(i).getBytes();
-                    }
-                    try {
-                        resultReceiver.pullFinished(atomTag, success, parcels);
-                    } catch (RemoteException e) {
-                        Log.w(TAG, "StatsPullResultReceiver failed for tag " + mAtomId
-                                + " due to TransactionTooLarge. Calling pullFinish with no data");
-                        StatsEventParcel[] emptyData = new StatsEventParcel[0];
-                        try {
-                            resultReceiver.pullFinished(atomTag, /*success=*/false, emptyData);
-                        } catch (RemoteException nestedException) {
-                            Log.w(TAG, "StatsPullResultReceiver failed for tag " + mAtomId
-                                    + " with empty payload");
-                        }
-                    }
-                });
+                mExecutor.execute(() -> executeCallback(atomTag, resultReceiver));
+            } catch (RejectedExecutionException e) {
+                Log.e(TAG, "RejectedExecutionException when executing "
+                        + "StatsPullAtomCallback for tag " + mAtomId, e);
+                sendPullFinished(resultReceiver, atomTag, /*success=*/false,
+                        new StatsEventParcel[0]);
+                throw e;
             } finally {
                 Binder.restoreCallingIdentity(token);
+            }
+        }
+
+        private void executeCallback(int atomTag, IPullAtomResultReceiver resultReceiver) {
+            List<StatsEvent> data = new ArrayList<>();
+            boolean success = false;
+            StatsEventParcel[] parcels = new StatsEventParcel[0];
+            try {
+                int successInt = mCallback.onPullAtom(atomTag, data);
+                success = successInt == PULL_SUCCESS;
+                parcels = new StatsEventParcel[data.size()];
+                for (int i = 0; i < data.size(); i++) {
+                    parcels[i] = new StatsEventParcel();
+                    parcels[i].buffer = data.get(i).getBytes();
+                }
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Runtime exception in StatsPullAtomCallback for tag " + mAtomId, e);
+                success = false;
+                parcels = new StatsEventParcel[0];
+                throw e;
+            } finally {
+                sendPullFinished(resultReceiver, atomTag, success, parcels);
+            }
+        }
+
+        private void sendPullFinished(IPullAtomResultReceiver resultReceiver, int atomTag,
+                boolean success, StatsEventParcel[] parcels) {
+            try {
+                resultReceiver.pullFinished(atomTag, success, parcels);
+            } catch (RemoteException e) {
+                Log.w(TAG, "StatsPullResultReceiver failed for tag " + mAtomId
+                        + " due to TransactionTooLarge. Calling pullFinish with no data");
+                try {
+                    resultReceiver.pullFinished(atomTag, /*success=*/false,
+                            new StatsEventParcel[0]);
+                } catch (RemoteException nestedException) {
+                    Log.w(TAG, "StatsPullResultReceiver failed for tag " + mAtomId
+                            + " with empty payload");
+                }
             }
         }
     }

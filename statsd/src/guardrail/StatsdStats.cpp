@@ -19,7 +19,6 @@
 #include "StatsdStats.h"
 
 #include <android/util/ProtoOutputStream.h>
-#include <com_android_os_statsd_flags.h>
 
 #include <iomanip>
 #include <sstream>
@@ -33,8 +32,6 @@
 namespace android {
 namespace os {
 namespace statsd {
-
-namespace flags = com::android::os::statsd::flags;
 
 using android::util::FIELD_COUNT_REPEATED;
 using android::util::FIELD_TYPE_BOOL;
@@ -74,6 +71,17 @@ const int FIELD_ID_QUEUE_STATS = 25;
 const int FIELD_ID_SOCKET_READ_STATS = 26;
 const int FIELD_ID_ERROR_STATS = 27;
 const int FIELD_ID_PULLER_ALARM_STATS = 29;
+const int FIELD_ID_SYSTEM_SUSPEND_STATS = 30;
+const int FIELD_ID_ASYNC_TASK_STATS = 31;
+
+const int FIELD_ID_SYSTEM_SUSPEND_COUNT = 1;
+const int FIELD_ID_SYSTEM_SUSPEND_TIME_BETWEEN_WAKEUPS = 2;
+const int FIELD_ID_SYSTEM_SUSPEND_SLEEP_DURATION = 3;
+const int FIELD_ID_SYSTEM_SUSPEND_EVENT_SLEEP_DELTA = 4;
+
+const int FIELD_ID_ASYNC_TASK_STATS_HANDLED_COUNT = 1;
+const int FIELD_ID_ASYNC_TASK_STATS_OVERFLOW_COUNT = 2;
+const int FIELD_ID_ASYNC_TASK_STATS_QUEUE_SIZE_HISTOGRAM = 3;
 
 const int FIELD_ID_RESTRICTED_METRIC_QUERY_STATS_CALLING_UID = 1;
 const int FIELD_ID_RESTRICTED_METRIC_QUERY_STATS_CONFIG_ID = 2;
@@ -108,6 +116,7 @@ const int FIELD_ID_OVERFLOW_MIN_HISTORY = 3;
 
 const int FIELD_ID_QUEUE_MAX_SIZE_OBSERVED = 1;
 const int FIELD_ID_QUEUE_MAX_SIZE_OBSERVED_ELAPSED_NANOS = 2;
+const int FIELD_ID_QUEUE_EVENT_PROCESSING_TIME_HISTOGRAM = 3;
 
 const int FIELD_ID_CONFIG_STATS_UID = 1;
 const int FIELD_ID_CONFIG_STATS_ID = 2;
@@ -123,6 +132,8 @@ const int FIELD_ID_CONFIG_STATS_INVALID_CONFIG_REASON = 24;
 const int FIELD_ID_CONFIG_STATS_BROADCAST = 10;
 const int FIELD_ID_CONFIG_STATS_DATA_DROP_TIME = 11;
 const int FIELD_ID_CONFIG_STATS_DATA_DROP_BYTES = 21;
+const int FIELD_ID_CONFIG_STATS_DATA_DROP_MAX_METRIC_ID = 40;
+const int FIELD_ID_CONFIG_STATS_DATA_DROP_MAX_METRIC_BYTES = 41;
 const int FIELD_ID_CONFIG_STATS_DUMP_REPORT_TIME = 12;
 const int FIELD_ID_CONFIG_STATS_DUMP_REPORT_BYTES = 20;
 const int FIELD_ID_CONFIG_STATS_MATCHER_STATS = 13;
@@ -149,6 +160,7 @@ const int FIELD_ID_DB_DELETION_TOO_OLD = 35;
 const int FIELD_ID_DB_DELETION_CONFIG_REMOVED = 36;
 const int FIELD_ID_DB_DELETION_CONFIG_UPDATED = 37;
 const int FIELD_ID_CONFIG_METADATA_PROVIDER_PROMOTION_FAILED = 38;
+const int FIELD_ID_CONFIG_STATS_REJECTED_ATOM_STATS = 39;
 
 const int FIELD_ID_INVALID_CONFIG_REASON_ENUM = 1;
 const int FIELD_ID_INVALID_CONFIG_REASON_METRIC_ID = 2;
@@ -161,6 +173,8 @@ const int FIELD_ID_INVALID_CONFIG_REASON_CONDITION_ID = 8;
 
 const int FIELD_ID_MATCHER_STATS_ID = 1;
 const int FIELD_ID_MATCHER_STATS_COUNT = 2;
+const int FIELD_ID_REJECTED_ATOM_STATS_ATOM_ID = 1;
+const int FIELD_ID_REJECTED_ATOM_STATS_COUNT = 2;
 const int FIELD_ID_CONDITION_STATS_ID = 1;
 const int FIELD_ID_CONDITION_STATS_COUNT = 2;
 const int FIELD_ID_METRIC_STATS_ID = 1;
@@ -247,6 +261,33 @@ const std::map<int, std::pair<size_t, size_t>> StatsdStats::kAtomDimensionKeySiz
         {util::CPU_TIME_PER_UID_FREQ, {6000, 10000}},
 };
 
+static const int32_t kNumBinsInEventQueueProcessingTimeHistogram = 11;
+static constexpr std::array<int64_t, 11> kEventQueueProcessingTimeBinsMs = {
+        1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 20000, LLONG_MAX};
+
+static constexpr std::array<int64_t, StatsdStats::kNumBinsInSystemWakeupHistogram>
+        kSystemWakeupBinsSec = {1,   2,    5,    10,   30,    60,    120,   300,
+                                600, 1800, 3600, 7200, 18000, 36000, 86400, LLONG_MAX};
+
+static constexpr std::array<int64_t, StatsdStats::kNumBinsInSleepDeltaHistogram>
+        kSleepDeltaBinsMicros = {-1000000,  -1000,     0,          10,         100,
+                                 1000,      10000,     100000,     1000000,    2000000,
+                                 5000000,   10000000,  30000000,   60000000,   120000000,
+                                 300000000, 600000000, 1800000000, 3600000000, LLONG_MAX};
+
+static const std::array<string, StatsdStats::kNumBinsInSleepDeltaHistogram> kSleepDeltaBinLabels = {
+        "< -1s",    "-1s to -1ms", "-1ms to 0", "0-10us", "10-100us", "100us-1ms", "1-10ms",
+        "10-100ms", "100ms-1s",    "1-2s",      "2-5s",   "5-10s",    "10-30s",    "30s-1m",
+        "1-2m",     "2-5m",        "5-10m",     "10-30m", "30m-1h",   "1h+"};
+
+static constexpr std::array<int64_t, 10> kAsyncTaskQueueSizeBins = {1,   5,   10,  50,  100,
+                                                                    200, 300, 400, 500, LLONG_MAX};
+
+static const std::array<string, StatsdStats::kNumBinsInSystemWakeupHistogram>
+        kSystemWakeupBinLabels = {"< 1s", "1-2s",  "2-5s",   "5-10s",  "10-30s", "30s-1m",
+                                  "1-2m", "2-5m",  "5-10m",  "10-30m", "30m-1h", "1-2h",
+                                  "2-5h", "5-10h", "10-24h", "24h+"};
+
 constexpr int64_t kLogFrequencyWindowNs = 100 * 1'000'000;  // 100ms
 constexpr size_t kTopNPeakRatesToReport = 50;
 
@@ -323,13 +364,12 @@ void printConfigStats(int out, const ConfigStats& configStats, bool verbose) {
         dprintf(out, "\tdeactivation time: %d\n", deactivationTime);
     }
 
-    auto dropTimePtr = configStats.data_drop_time_sec.begin();
-    auto dropBytesPtr = configStats.data_drop_bytes.begin();
-    for (size_t i = 0; i < configStats.data_drop_time_sec.size();
-         i++, dropTimePtr++, dropBytesPtr++) {
-        dprintf(out, "\tdata drop time: %s(%lld) with %lld bytes\n",
-                buildTimeString(*dropTimePtr).c_str(), (long long)*dropTimePtr,
-                (long long)*dropBytesPtr);
+    for (const auto& dropEvent : configStats.data_drop_stats) {
+        dprintf(out,
+                "\tdata drop time: %s(%lld) with %lld bytes, max metric %lld with %lld bytes\n",
+                buildTimeString(dropEvent.timeSec).c_str(), (long long)dropEvent.timeSec,
+                (long long)dropEvent.totalBytes, (long long)dropEvent.maxMetricId,
+                (long long)dropEvent.maxMetricBytes);
     }
 
     for (const auto& dump : configStats.dump_report_stats) {
@@ -341,6 +381,11 @@ void printConfigStats(int out, const ConfigStats& configStats, bool verbose) {
     if (verbose) {
         for (const auto& stats : configStats.matcher_stats) {
             dprintf(out, "matcher %lld matched %d times\n", (long long)stats.first, stats.second);
+        }
+
+        for (const auto& stats : configStats.rejected_atom_stats) {
+            dprintf(out, "atom %d rejected %d times due to credential check failures\n",
+                    stats.first, stats.second);
         }
 
         for (const auto& stats : configStats.condition_stats) {
@@ -389,10 +434,16 @@ void printConfigStats(int out, const ConfigStats& configStats, bool verbose) {
 
 StatsdStats::StatsdStats()
     : mStatsdStatsId(rand()),
+      mEventProcessingTimeHistogram(kNumBinsInEventQueueProcessingTimeHistogram),
+      mAsyncTaskQueueSizeHistogram(kNumBinsInAsyncTaskQueueSizeHistogram),
       mLoggingRateStats(kMaxPushedAtomId + kMaxNonPlatformPushedAtoms, kLogFrequencyWindowNs),
-      mSocketBatchReadHistogram(kNumBinsInSocketBatchReadHistogram) {
+      mSocketBatchReadHistogram(kNumBinsInSocketBatchReadHistogram),
+      mSystemWakeupHistogram(kNumBinsInSystemWakeupHistogram),
+      mSystemSleepDurationHistogram(kNumBinsInSleepDeltaHistogram),
+      mEventSleepDeltaHistogram(kNumBinsInSleepDeltaHistogram) {
     mPushedAtomStats.resize(kMaxPushedAtomId + 1);
     mStartTimeSec = getWallClockSec();
+    mLastEventSleepDeltaNs = getElapsedRealtimeNs() - getSystemUptimeNanos();
 }
 
 StatsdStats& StatsdStats::getInstance() {
@@ -589,10 +640,6 @@ void StatsdStats::noteActivationBroadcastGuardrailHit(const int uid, const int32
     guardrailTimes.push_back(timeSec);
 }
 
-void StatsdStats::noteDataDropped(const ConfigKey& key, const size_t totalBytes) {
-    noteDataDropped(key, totalBytes, getWallClockSec());
-}
-
 void StatsdStats::noteEventQueueOverflow(int64_t oldestEventTimestampNs, int32_t atomId) {
     lock_guard lock(mLock);
 
@@ -618,6 +665,18 @@ void StatsdStats::noteEventQueueSize(int32_t size, int64_t eventTimestampNs) {
         mEventQueueMaxSizeObserved = size;
         mEventQueueMaxSizeObservedElapsedNanos = eventTimestampNs;
     }
+}
+
+void StatsdStats::noteEventProcessingTime(int64_t processingTimeNs) {
+    lock_guard lock(mLock);
+    int64_t processingTimeMs = processingTimeNs / 1000000;
+    size_t bin = 0;
+    for (; bin < kEventQueueProcessingTimeBinsMs.size(); ++bin) {
+        if (processingTimeMs < kEventQueueProcessingTimeBinsMs[bin]) {
+            break;
+        }
+    }
+    mEventProcessingTimeHistogram[bin]++;
 }
 
 void StatsdStats::noteAtomDroppedLocked(int32_t atomId) {
@@ -656,19 +715,22 @@ void StatsdStats::noteAtomSocketLoss(const SocketLossInfo& lossInfo) {
     }
 }
 
-void StatsdStats::noteDataDropped(const ConfigKey& key, const size_t totalBytes, int32_t timeSec) {
+void StatsdStats::noteDataDropped(const ConfigKey& key, const size_t totalBytes,
+                                  int64_t maxMetricId, size_t maxMetricBytes, int32_t timeSec) {
+    if (timeSec == -1) {
+        timeSec = getWallClockSec();
+    }
     lock_guard lock(mLock);
     auto it = mConfigStats.find(key);
     if (it == mConfigStats.end()) {
         ALOGE("Config key %s not found!", key.ToString().c_str());
         return;
     }
-    if (it->second->data_drop_time_sec.size() == kMaxTimestampCount) {
-        it->second->data_drop_time_sec.pop_front();
-        it->second->data_drop_bytes.pop_front();
+    if (it->second->data_drop_stats.size() == kMaxTimestampCount) {
+        it->second->data_drop_stats.pop_front();
     }
-    it->second->data_drop_time_sec.push_back(timeSec);
-    it->second->data_drop_bytes.push_back(totalBytes);
+    it->second->data_drop_stats.push_back(
+            {timeSec, (int64_t)totalBytes, maxMetricId, (int64_t)maxMetricBytes});
 }
 
 void StatsdStats::noteMetricsReportSent(const ConfigKey& key, const size_t numBytes,
@@ -852,6 +914,20 @@ void StatsdStats::noteMatcherMatched(const ConfigKey& key, const int64_t id) {
     statsIt->second->matcher_stats[id]++;
 }
 
+void StatsdStats::noteAtomRejected(const ConfigKey& key, int atomId) {
+    lock_guard lock(mLock);
+
+    auto statsIt = mConfigStats.find(key);
+    if (statsIt == mConfigStats.end()) {
+        return;
+    }
+    auto& rejectedStats = statsIt->second->rejected_atom_stats;
+    if (rejectedStats.size() < kMaxRejectedAtomCountPerConfig ||
+        rejectedStats.find(atomId) != rejectedStats.end()) {
+        rejectedStats[atomId]++;
+    }
+}
+
 void StatsdStats::noteAnomalyDeclared(const ConfigKey& key, const int64_t id) {
     lock_guard lock(mLock);
     auto statsIt = mConfigStats.find(key);
@@ -869,6 +945,27 @@ void StatsdStats::noteRegisteredAnomalyAlarmChanged() {
 void StatsdStats::noteRegisteredPeriodicAlarmChanged() {
     lock_guard lock(mLock);
     mPeriodicAlarmRegisteredStats++;
+}
+
+void StatsdStats::noteAsyncTaskHandled() {
+    lock_guard lock(mLock);
+    mAsyncTaskStats.handledCount++;
+}
+
+void StatsdStats::noteAsyncTaskOverflow() {
+    lock_guard lock(mLock);
+    mAsyncTaskStats.overflowCount++;
+}
+
+void StatsdStats::noteAsyncTaskQueueSize(int32_t size) {
+    size_t bin = 0;
+    for (; bin < kAsyncTaskQueueSizeBins.size(); ++bin) {
+        if (size < kAsyncTaskQueueSizeBins[bin]) {
+            break;
+        }
+    }
+    lock_guard lock(mLock);
+    mAsyncTaskQueueSizeHistogram[bin]++;
 }
 
 void StatsdStats::updateMinPullIntervalSec(int pullAtomId, long intervalSec) {
@@ -932,11 +1029,6 @@ void StatsdStats::notePullExceedMaxDelay(int pullAtomId) {
 
 void StatsdStats::noteAtomLogged(int atomId, int64_t eventTimestampNs, bool isSkipped) {
     lock_guard lock(mLock);
-
-    noteAtomLoggedLocked(atomId, eventTimestampNs, isSkipped);
-}
-
-void StatsdStats::noteAtomLoggedLocked(int atomId, int64_t eventTimestampNs, bool isSkipped) {
     if (atomId >= 0 && atomId <= kMaxPushedAtomId) {
         mPushedAtomStats[atomId].logCount++;
         mPushedAtomStats[atomId].skipCount += isSkipped;
@@ -952,9 +1044,10 @@ void StatsdStats::noteAtomLoggedLocked(int atomId, int64_t eventTimestampNs, boo
         }
     }
 
-    if (flags::enable_logging_rate_stats_collection()) {
-        mLoggingRateStats.noteLogEvent(atomId, eventTimestampNs);
-    }
+    mLoggingRateStats.noteLogEvent(atomId, eventTimestampNs);
+
+    // Get current times to decrease likelihood of sleep between getting the two timestamps.
+    noteLogEventUptimeLocked(getElapsedRealtimeNs(), getSystemUptimeNanos());
 }
 
 void StatsdStats::noteSystemServerRestart(int32_t timeSec) {
@@ -1042,11 +1135,6 @@ void StatsdStats::noteConditionChangeInNextBucket(int64_t metricId) {
 void StatsdStats::noteInvalidatedBucket(int64_t metricId) {
     lock_guard lock(mLock);
     getAtomMetricStats(metricId).invalidatedBucket++;
-}
-
-void StatsdStats::noteBucketCount(int64_t metricId) {
-    lock_guard lock(mLock);
-    getAtomMetricStats(metricId).bucketCount++;
 }
 
 void StatsdStats::noteBucketBoundaryDelayNs(int64_t metricId, int64_t timeDelayNs) {
@@ -1285,6 +1373,51 @@ void StatsdStats::noteSubscriptionPullThreadWakeup() {
     mSubscriptionPullThreadWakeupCount++;
 }
 
+void StatsdStats::noteSystemWakeup(int64_t elapsedRealtimeNs, int64_t uptimeNs) {
+    lock_guard lock(mLock);
+    mSystemWakeupCount++;
+    int64_t diffSec = (elapsedRealtimeNs - mLastSystemWakeupTimeNs) / NS_PER_SEC;
+    if (diffSec < 0) {
+        ALOGE("Unexpected negative time difference for system wakeup.");
+        diffSec = 0;
+    }
+    size_t bin = 0;
+    for (; bin < kSystemWakeupBinsSec.size(); ++bin) {
+        if (diffSec < kSystemWakeupBinsSec[bin]) {
+            break;
+        }
+    }
+    mSystemWakeupHistogram[bin]++;
+    mLastSystemWakeupTimeNs = elapsedRealtimeNs;
+
+    int64_t totalSleepNs = elapsedRealtimeNs - uptimeNs;
+    int64_t cycleSleepNs = totalSleepNs - mLastSystemSleepTimeNs;
+    int64_t cycleSleepMicros = cycleSleepNs / 1000;
+    bin = 0;
+    for (; bin < kSleepDeltaBinsMicros.size(); ++bin) {
+        if (cycleSleepMicros < kSleepDeltaBinsMicros[bin]) {
+            break;
+        }
+    }
+    mSystemSleepDurationHistogram[bin]++;
+    mLastSystemSleepTimeNs = totalSleepNs;
+}
+
+void StatsdStats::noteLogEventUptimeLocked(int64_t elapsedRealtimeNs, int64_t uptimeNs) {
+    int64_t currentSleepDeltaNs = elapsedRealtimeNs - uptimeNs;
+    int64_t incrementalSleepNs = currentSleepDeltaNs - mLastEventSleepDeltaNs;
+
+    int64_t incrementalSleepMicros = incrementalSleepNs / 1000;
+    size_t bin = 0;
+    for (; bin < kSleepDeltaBinsMicros.size(); ++bin) {
+        if (incrementalSleepMicros < kSleepDeltaBinsMicros[bin]) {
+            break;
+        }
+    }
+    mEventSleepDeltaHistogram[bin]++;
+    mLastEventSleepDeltaNs = currentSleepDeltaNs;
+}
+
 StatsdStats::AtomMetricStats& StatsdStats::getAtomMetricStats(int64_t metricId) {
     auto atomMetricStatsIter = mAtomMetricStats.find(metricId);
     if (atomMetricStatsIter != mAtomMetricStats.end()) {
@@ -1307,6 +1440,7 @@ void StatsdStats::resetInternalLocked() {
     mNonPlatformPushedAtomStats.clear();
     mAnomalyAlarmRegisteredStats = 0;
     mPeriodicAlarmRegisteredStats = 0;
+    mAsyncTaskStats = {};
     mSystemServerRestartSec.clear();
     mLogLossStats.clear();
     mOverflowCount = 0;
@@ -1318,11 +1452,11 @@ void StatsdStats::resetInternalLocked() {
         config.second->broadcast_sent_time_sec.clear();
         config.second->activation_time_sec.clear();
         config.second->deactivation_time_sec.clear();
-        config.second->data_drop_time_sec.clear();
-        config.second->data_drop_bytes.clear();
+        config.second->data_drop_stats.clear();
         config.second->dump_report_stats.clear();
         config.second->annotations.clear();
         config.second->matcher_stats.clear();
+        config.second->rejected_atom_stats.clear();
         config.second->condition_stats.clear();
         config.second->metric_stats.clear();
         config.second->metric_dimension_in_condition_stats.clear();
@@ -1371,7 +1505,15 @@ void StatsdStats::resetInternalLocked() {
     mPushedAtomDropsStats.clear();
     mRestrictedMetricQueryStats.clear();
     mSubscriptionPullThreadWakeupCount = 0;
+    std::fill(mEventProcessingTimeHistogram.begin(), mEventProcessingTimeHistogram.end(), 0);
+    mSystemWakeupCount = 0;
+    std::fill(mSystemWakeupHistogram.begin(), mSystemWakeupHistogram.end(), 0);
+    std::fill(mSystemSleepDurationHistogram.begin(), mSystemSleepDurationHistogram.end(), 0);
+    std::fill(mEventSleepDeltaHistogram.begin(), mEventSleepDeltaHistogram.end(), 0);
+    mLastEventSleepDeltaNs = getElapsedRealtimeNs() - getSystemUptimeNanos();
+    mLastSystemSleepTimeNs = mLastEventSleepDeltaNs;
     std::fill(mSocketBatchReadHistogram.begin(), mSocketBatchReadHistogram.end(), 0);
+    std::fill(mAsyncTaskQueueSizeHistogram.begin(), mAsyncTaskQueueSizeHistogram.end(), 0);
     mLargeBatchSocketReadStats.clear();
 
     for (auto it = mSubscriptionStats.begin(); it != mSubscriptionStats.end();) {
@@ -1514,6 +1656,27 @@ void StatsdStats::dumpStats(int out) const {
         dprintf(out, "Subscriber alarm registrations: %d\n", mPeriodicAlarmRegisteredStats);
     }
 
+    if (mAsyncTaskStats.handledCount > 0 || mAsyncTaskStats.overflowCount > 0) {
+        dprintf(out, "Async tasks handled: %d, overflow: %d\n", mAsyncTaskStats.handledCount,
+                mAsyncTaskStats.overflowCount);
+        dprintf(out, "Async task queue size histogram:\n");
+        for (int i = 0; i < kNumBinsInAsyncTaskQueueSizeHistogram; i++) {
+            if (mAsyncTaskQueueSizeHistogram[i] == 0) {
+                continue;
+            }
+            string range;
+            if (i == 0) {
+                range = "[0-" + to_string(kAsyncTaskQueueSizeBins[0] - 1) + "]";
+            } else if (i == kNumBinsInAsyncTaskQueueSizeHistogram - 1) {
+                range = "[" + to_string(kAsyncTaskQueueSizeBins[i - 1]) + "+]";
+            } else {
+                range = "[" + to_string(kAsyncTaskQueueSizeBins[i - 1]) + "-" +
+                        to_string(kAsyncTaskQueueSizeBins[i] - 1) + "]";
+            }
+            dprintf(out, "%s: %d\n", range.c_str(), mAsyncTaskQueueSizeHistogram[i]);
+        }
+    }
+
     dprintf(out, "UID map stats: bytes=%d, changes=%d, deleted=%d, changes lost=%d\n",
             mUidMapStats.bytes_used, mUidMapStats.changes, mUidMapStats.deleted_apps,
             mUidMapStats.dropped_changes);
@@ -1603,6 +1766,11 @@ void StatsdStats::dumpStats(int out) const {
     dprintf(out, "Event queue max size: %d; Observed at : %lld\n", mEventQueueMaxSizeObserved,
             (long long)mEventQueueMaxSizeObservedElapsedNanos);
 
+    dprintf(out, "Event processing time histogram:\n");
+    for (int i = 0; i < kNumBinsInEventQueueProcessingTimeHistogram; i++) {
+        dprintf(out, "Bin %d: %d\n", i, mEventProcessingTimeHistogram[i]);
+    }
+
     if (mActivationBroadcastGuardrailStats.size() > 0) {
         dprintf(out, "********mActivationBroadcastGuardrail stats***********\n");
         for (const auto& pair: mActivationBroadcastGuardrailStats) {
@@ -1616,6 +1784,49 @@ void StatsdStats::dumpStats(int out) const {
 
     dprintf(out, "********Atom Subscription stats***********\n");
     dprintf(out, "Pull thread wakeup count: %d\n", mSubscriptionPullThreadWakeupCount);
+    dprintf(out, "System suspend wakeup count: %d\n", mSystemWakeupCount);
+    dprintf(out, "System suspend wakeup histogram: \n");
+    for (size_t i = 0; i < mSystemWakeupHistogram.size(); i++) {
+        if (mSystemWakeupHistogram[i] == 0) {
+            continue;
+        }
+        dprintf(out, " %s: %lld", kSystemWakeupBinLabels[i].c_str(),
+                (long long)mSystemWakeupHistogram[i]);
+        if (i != mSystemWakeupHistogram.size() - 1) {
+            dprintf(out, ",");
+        } else {
+            dprintf(out, "\n");
+        }
+    }
+
+    dprintf(out, "System sleep duration histogram: \n");
+    for (size_t i = 0; i < mSystemSleepDurationHistogram.size(); i++) {
+        if (mSystemSleepDurationHistogram[i] == 0) {
+            continue;
+        }
+        dprintf(out, " %s: %lld", kSleepDeltaBinLabels[i].c_str(),
+                (long long)mSystemSleepDurationHistogram[i]);
+        if (i != mSystemSleepDurationHistogram.size() - 1) {
+            dprintf(out, ",");
+        } else {
+            dprintf(out, "\n");
+        }
+    }
+
+    dprintf(out, "Event sleep delta histogram: \n");
+    for (size_t i = 0; i < mEventSleepDeltaHistogram.size(); i++) {
+        if (mEventSleepDeltaHistogram[i] == 0) {
+            continue;
+        }
+        dprintf(out, " %s: %lld", kSleepDeltaBinLabels[i].c_str(),
+                (long long)mEventSleepDeltaHistogram[i]);
+        if (i != mEventSleepDeltaHistogram.size() - 1) {
+            dprintf(out, ",");
+        } else {
+            dprintf(out, "\n");
+        }
+    }
+
     for (const auto& [id, subStats] : mSubscriptionStats) {
         dprintf(out,
                 "Subscription %d: pushed_atom_count=%d, pulled_atom_count=%d, flush_count=%d\n", id,
@@ -1650,13 +1861,11 @@ void StatsdStats::dumpStats(int out) const {
         dprintf(out, "IllegalState type %d: count=%d\n", errorType, count);
     }
 
-    if (flags::parallel_pulls()) {
-        dprintf(out, "********PullerAlarmStats********\n");
-        dprintf(out, "Alarms with pulls: %d\n", mPullerAlarmStats.alarm_with_pulls_count);
-        dprintf(out, "Alarms without pulls: %d\n", mPullerAlarmStats.alarm_without_pulls_count);
-        dprintf(out, "Alarms with puller errors: %d\n",
-                mPullerAlarmStats.alarm_with_puller_errors_count);
-    }
+    dprintf(out, "********PullerAlarmStats********\n");
+    dprintf(out, "Alarms with pulls: %d\n", mPullerAlarmStats.alarm_with_pulls_count);
+    dprintf(out, "Alarms without pulls: %d\n", mPullerAlarmStats.alarm_without_pulls_count);
+    dprintf(out, "Alarms with puller errors: %d\n",
+            mPullerAlarmStats.alarm_with_puller_errors_count);
 
     dprintf(out, "\n");
     dprintf(out, "********Statsd Stats Id***********\n");
@@ -1781,15 +1990,18 @@ void addConfigStatsToProto(const ConfigStats& configStats, ProtoOutputStream* pr
                      deactivation);
     }
 
-    for (const auto& drop_time : configStats.data_drop_time_sec) {
+    for (const auto& drop_event : configStats.data_drop_stats) {
         proto->write(FIELD_TYPE_INT32 | FIELD_ID_CONFIG_STATS_DATA_DROP_TIME | FIELD_COUNT_REPEATED,
-                     drop_time);
-    }
-
-    for (const auto& drop_bytes : configStats.data_drop_bytes) {
+                     drop_event.timeSec);
         proto->write(
                 FIELD_TYPE_INT64 | FIELD_ID_CONFIG_STATS_DATA_DROP_BYTES | FIELD_COUNT_REPEATED,
-                (long long)drop_bytes);
+                (long long)drop_event.totalBytes);
+        proto->write(FIELD_TYPE_INT64 | FIELD_ID_CONFIG_STATS_DATA_DROP_MAX_METRIC_ID |
+                             FIELD_COUNT_REPEATED,
+                     (long long)drop_event.maxMetricId);
+        proto->write(FIELD_TYPE_INT64 | FIELD_ID_CONFIG_STATS_DATA_DROP_MAX_METRIC_BYTES |
+                             FIELD_COUNT_REPEATED,
+                     (long long)drop_event.maxMetricBytes);
     }
 
     for (const auto& dump : configStats.dump_report_stats) {
@@ -1824,6 +2036,14 @@ void addConfigStatsToProto(const ConfigStats& configStats, ProtoOutputStream* pr
                                           FIELD_ID_CONFIG_STATS_MATCHER_STATS);
         proto->write(FIELD_TYPE_INT64 | FIELD_ID_MATCHER_STATS_ID, (long long)pair.first);
         proto->write(FIELD_TYPE_INT32 | FIELD_ID_MATCHER_STATS_COUNT, pair.second);
+        proto->end(tmpToken);
+    }
+
+    for (const auto& pair : configStats.rejected_atom_stats) {
+        uint64_t tmpToken = proto->start(FIELD_TYPE_MESSAGE | FIELD_COUNT_REPEATED |
+                                         FIELD_ID_CONFIG_STATS_REJECTED_ATOM_STATS);
+        proto->write(FIELD_TYPE_INT32 | FIELD_ID_REJECTED_ATOM_STATS_ATOM_ID, pair.first);
+        proto->write(FIELD_TYPE_INT32 | FIELD_ID_REJECTED_ATOM_STATS_COUNT, pair.second);
         proto->end(tmpToken);
     }
 
@@ -1933,10 +2153,8 @@ void StatsdStats::dumpStats(vector<uint8_t>* output, bool reset) {
     }
 
     std::unordered_map<int32_t, int32_t> atomsLoggingPeakRates;
-    if (flags::enable_logging_rate_stats_collection()) {
-        auto result = mLoggingRateStats.getMaxRates(kTopNPeakRatesToReport);
-        atomsLoggingPeakRates = std::unordered_map<int32_t, int32_t>(result.begin(), result.end());
-    }
+    auto result = mLoggingRateStats.getMaxRates(kTopNPeakRatesToReport);
+    atomsLoggingPeakRates = std::unordered_map<int32_t, int32_t>(result.begin(), result.end());
 
     const size_t atomCounts = mPushedAtomStats.size();
     for (size_t i = 2; i < atomCounts; i++) {
@@ -1953,12 +2171,10 @@ void StatsdStats::dumpStats(vector<uint8_t>* output, bool reset) {
                                      &proto);
             writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_SKIP_COUNT,
                                      mPushedAtomStats[i].skipCount, &proto);
-            if (flags::enable_logging_rate_stats_collection()) {
-                auto peakRateIt = atomsLoggingPeakRates.find((int32_t)i);
-                if (peakRateIt != atomsLoggingPeakRates.end()) {
-                    writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_PEAK_RATE,
-                                             peakRateIt->second, &proto);
-                }
+            auto peakRateIt = atomsLoggingPeakRates.find((int32_t)i);
+            if (peakRateIt != atomsLoggingPeakRates.end()) {
+                writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_PEAK_RATE,
+                                         peakRateIt->second, &proto);
             }
             proto.end(token);
         }
@@ -1976,12 +2192,10 @@ void StatsdStats::dumpStats(vector<uint8_t>* output, bool reset) {
         writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_DROPS_COUNT, drops, &proto);
         writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_SKIP_COUNT,
                                  pair.second.skipCount, &proto);
-        if (flags::enable_logging_rate_stats_collection()) {
-            auto peakRateIt = atomsLoggingPeakRates.find(pair.first);
-            if (peakRateIt != atomsLoggingPeakRates.end()) {
-                writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_PEAK_RATE,
-                                         peakRateIt->second, &proto);
-            }
+        auto peakRateIt = atomsLoggingPeakRates.find(pair.first);
+        if (peakRateIt != atomsLoggingPeakRates.end()) {
+            writeNonZeroStatToStream(FIELD_TYPE_INT32 | FIELD_ID_ATOM_STATS_PEAK_RATE,
+                                     peakRateIt->second, &proto);
         }
         proto.end(token);
     }
@@ -2042,6 +2256,11 @@ void StatsdStats::dumpStats(vector<uint8_t>* output, bool reset) {
                 (int32_t)mEventQueueMaxSizeObserved);
     proto.write(FIELD_TYPE_INT64 | FIELD_ID_QUEUE_MAX_SIZE_OBSERVED_ELAPSED_NANOS,
                 (long long)mEventQueueMaxSizeObservedElapsedNanos);
+    for (int i = 0; i < kNumBinsInEventQueueProcessingTimeHistogram; i++) {
+        proto.write(FIELD_TYPE_INT32 | FIELD_ID_QUEUE_EVENT_PROCESSING_TIME_HISTOGRAM |
+                            FIELD_COUNT_REPEATED,
+                    mEventProcessingTimeHistogram[i]);
+    }
     proto.end(queueStatsToken);
 
     for (const auto& restart : mSystemServerRestartSec) {
@@ -2206,6 +2425,50 @@ void StatsdStats::dumpStats(vector<uint8_t>* output, bool reset) {
 
     addErrorStatsToProto(mErrorStats, &proto);
     addPullerAlarmStatsToProto(mPullerAlarmStats, &proto);
+
+    const uint64_t suspendToken = proto.start(FIELD_TYPE_MESSAGE | FIELD_ID_SYSTEM_SUSPEND_STATS);
+    proto.write(FIELD_TYPE_INT32 | FIELD_ID_SYSTEM_SUSPEND_COUNT, mSystemWakeupCount);
+    for (const auto& it : mSystemWakeupHistogram) {
+        proto.write(FIELD_TYPE_INT64 | FIELD_ID_SYSTEM_SUSPEND_TIME_BETWEEN_WAKEUPS |
+                            FIELD_COUNT_REPEATED,
+                    it);
+    }
+    for (const auto& it : mSystemSleepDurationHistogram) {
+        proto.write(
+                FIELD_TYPE_INT64 | FIELD_ID_SYSTEM_SUSPEND_SLEEP_DURATION | FIELD_COUNT_REPEATED,
+                it);
+    }
+    for (const auto& it : mEventSleepDeltaHistogram) {
+        proto.write(
+                FIELD_TYPE_INT64 | FIELD_ID_SYSTEM_SUSPEND_EVENT_SLEEP_DELTA | FIELD_COUNT_REPEATED,
+                it);
+    }
+    proto.end(suspendToken);
+
+    bool hasHistogramData = false;
+    for (int count : mAsyncTaskQueueSizeHistogram) {
+        if (count > 0) {
+            hasHistogramData = true;
+            break;
+        }
+    }
+    if (mAsyncTaskStats.handledCount > 0 || mAsyncTaskStats.overflowCount > 0 || hasHistogramData) {
+        uint64_t token = proto.start(FIELD_TYPE_MESSAGE | FIELD_ID_ASYNC_TASK_STATS);
+        if (mAsyncTaskStats.handledCount > 0) {
+            proto.write(FIELD_TYPE_INT32 | FIELD_ID_ASYNC_TASK_STATS_HANDLED_COUNT,
+                        mAsyncTaskStats.handledCount);
+        }
+        if (mAsyncTaskStats.overflowCount > 0) {
+            proto.write(FIELD_TYPE_INT32 | FIELD_ID_ASYNC_TASK_STATS_OVERFLOW_COUNT,
+                        mAsyncTaskStats.overflowCount);
+        }
+        for (int i = 0; i < kNumBinsInAsyncTaskQueueSizeHistogram; i++) {
+            proto.write(FIELD_TYPE_INT32 | FIELD_ID_ASYNC_TASK_STATS_QUEUE_SIZE_HISTOGRAM |
+                                FIELD_COUNT_REPEATED,
+                        mAsyncTaskQueueSizeHistogram[i]);
+        }
+        proto.end(token);
+    }
 
     output->clear();
     proto.serializeToVector(output);

@@ -18,8 +18,9 @@
 
 #include <gtest/gtest_prod.h>
 #include <src/uid_data.pb.h>
-#include <utils/RefBase.h>
+#include <utils/LightRefBase.h>
 #include <utils/String16.h>
+#include <utils/StrongPointer.h>
 
 #include <list>
 #include <mutex>
@@ -95,14 +96,15 @@ struct UidMapOptions {
     std::set<std::string> allowlistedPackages = {};
 };
 
+const unsigned int kBytesSnapshotRecord = sizeof(struct AppData);
 const unsigned int kBytesChangeRecord = sizeof(struct ChangeRecord);
 
 // UidMap keeps track of what the corresponding app name (APK name) and version code for every uid
 // at any given moment. This map must be updated by StatsCompanionService.
-class UidMap : public virtual RefBase {
+class UidMap : public LightRefBase<UidMap> {
 public:
     UidMap();
-    ~UidMap();
+    virtual ~UidMap();
     static const std::map<std::string, uint32_t> sAidToUidMapping;
 
     static sp<UidMap> getInstance();
@@ -208,17 +210,11 @@ private:
     // Returns the minimum value from mConfigKeys.
     int64_t getMinimumTimestampNs();
 
-    // If our current used bytes is above the limit, then we clear out the earliest snapshot. If
-    // there are no more snapshots, then we clear out the earliest delta. We repeat the deletions
-    // until the memory consumed by mOutput is below the specified limit.
-    void ensureBytesUsedBelowLimit();
+    // Updates mBytesUsed and reports the memory footprint to StatsdStats.
+    void updateBytesUsed();
 
-    // Override used for testing the max memory allowed by uid map. 0 means we use the value
-    // specified in StatsdStats.h with the rest of the guardrails.
-    size_t maxBytesOverride = 0;
-
-    // Cache the size of mOutput;
-    size_t mBytesUsed;
+    // Cache the approximate memory footprint of the active snapshot map and changes.
+    size_t mBytesUsed = 0;
 
     // Allows unit-test to access private methods.
     FRIEND_TEST(RestrictedEventMetricE2eTest, TestRestrictedConfigUpdateDoesNotUpdateUidMap);
@@ -229,7 +225,6 @@ private:
     FRIEND_TEST(UidMapTest, TestRemovedAppOverGuardrail);
     FRIEND_TEST(UidMapTest, TestOutputIncludesAtLeastOneSnapshot);
     FRIEND_TEST(UidMapTest, TestMemoryComputed);
-    FRIEND_TEST(UidMapTest, TestMemoryGuardrail);
 };
 
 }  // namespace statsd

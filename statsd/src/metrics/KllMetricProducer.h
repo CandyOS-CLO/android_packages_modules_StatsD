@@ -55,6 +55,10 @@ public:
         return METRIC_TYPE_KLL;
     }
 
+    inline bool useDiff() const override {
+        return false;
+    }
+
 protected:
 private:
     inline std::optional<int64_t> getConditionIdForMetric(const StatsdConfig& config,

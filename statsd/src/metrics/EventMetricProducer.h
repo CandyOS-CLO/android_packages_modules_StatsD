@@ -17,14 +17,14 @@
 #ifndef EVENT_METRIC_PRODUCER_H
 #define EVENT_METRIC_PRODUCER_H
 
-#include <unordered_map>
-
 #include <android/util/ProtoOutputStream.h>
 
-#include "../condition/ConditionTracker.h"
-#include "../matchers/matcher_util.h"
+#include <unordered_map>
+
 #include "HashableDimensionKey.h"
 #include "MetricProducer.h"
+#include "condition/ConditionTracker.h"
+#include "matchers/matcher_util.h"
 #include "src/statsd_config.pb.h"
 #include "stats_util.h"
 
@@ -39,11 +39,10 @@ public:
             const std::vector<ConditionState>& initialConditionCache,
             const sp<ConditionWizard>& wizard, const uint64_t protoHash, int64_t startTimeNs,
             const wp<ConfigMetadataProvider> configMetadataProvider,
+            const StateInfoMap& stateInfoMap,
             const std::unordered_map<int, std::shared_ptr<Activation>>& eventActivationMap = {},
             const std::unordered_map<int, std::vector<std::shared_ptr<Activation>>>&
-                    eventDeactivationMap = {},
-            const std::vector<int>& slicedStateAtoms = {},
-            const std::unordered_map<int, std::unordered_map<int, int64_t>>& stateGroupMap = {});
+                    eventDeactivationMap = {});
 
     virtual ~EventMetricProducer();
 
@@ -61,9 +60,10 @@ private:
             const ConditionKey& conditionKey, bool condition, const LogEvent& event,
             const std::map<int, HashableDimensionKey>& statePrimaryKeys) override;
 
-    void onDumpReportLocked(const int64_t dumpTimeNs, const bool include_current_partial_bucket,
-                            const bool erase_data, const DumpLatency dumpLatency,
-                            std::set<std::string>* str_set, std::set<int32_t>& usedUids,
+    void onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
+                            const bool include_current_partial_bucket, const bool erase_data,
+                            const DumpLatency dumpLatency, std::set<std::string>* str_set,
+                            std::set<int32_t>& usedUids,
                             android::util::ProtoOutputStream* protoOutput) override;
     void clearPastBucketsLocked(const int64_t dumpTimeNs) override;
 

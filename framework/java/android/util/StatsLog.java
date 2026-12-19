@@ -20,6 +20,7 @@ import static android.Manifest.permission.DUMP;
 import static android.Manifest.permission.PACKAGE_USAGE_STATS;
 
 import android.Manifest;
+import android.annotation.Hide;
 import android.annotation.IntDef;
 import android.annotation.NonNull;
 import android.annotation.RequiresPermission;
@@ -67,8 +68,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -79,8 +78,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -91,8 +88,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -103,8 +98,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -117,8 +110,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -129,8 +120,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -141,8 +130,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -154,8 +141,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -167,8 +152,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -181,8 +164,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -195,8 +176,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -209,8 +188,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -223,8 +200,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -237,8 +212,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -251,8 +224,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -265,8 +236,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -279,8 +248,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -293,8 +260,6 @@ public final class StatsLog {
      *
      * The ID is a byte since StatsEvent.addBooleanAnnotation() and StatsEvent.addIntAnnotation()
      * accept byte as the type for annotation ids to save space.
-     *
-     * @hide
      */
     @SuppressLint("NoByteOrShort")
     @SystemApi
@@ -302,7 +267,7 @@ public final class StatsLog {
     public static final byte ANNOTATION_ID_FIELD_RESTRICTION_DEMOGRAPHIC_CLASSIFICATION = 18;
 
 
-    /** @hide */
+    @Hide
     @IntDef(prefix = { "RESTRICTION_CATEGORY_" }, value = {
             RESTRICTION_CATEGORY_DIAGNOSTIC,
             RESTRICTION_CATEGORY_SYSTEM_INTELLIGENCE,
@@ -313,8 +278,6 @@ public final class StatsLog {
 
     /**
      * Restriction category for atoms about diagnostics.
-     *
-     * @hide
      */
     @SystemApi
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -322,8 +285,6 @@ public final class StatsLog {
 
     /**
      * Restriction category for atoms about system intelligence.
-     *
-     * @hide
      */
     @SystemApi
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -331,8 +292,6 @@ public final class StatsLog {
 
     /**
      * Restriction category for atoms about authentication.
-     *
-     * @hide
      */
     @SystemApi
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -340,8 +299,6 @@ public final class StatsLog {
 
     /**
      * Restriction category for atoms about fraud and abuse.
-     *
-     * @hide
      */
     @SystemApi
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -445,9 +402,7 @@ public final class StatsLog {
      *
      * @param buffer    The encoded buffer of data to write.
      * @param size      The number of bytes from the buffer to write.
-     * @hide
      * @deprecated Use {@link write(final StatsEvent statsEvent)} instead.
-     *
      */
     @Deprecated
     @SystemApi
@@ -476,7 +431,6 @@ public final class StatsLog {
      * No further action should be taken on the StatsEvent object following this call.
      *
      * @param statsEvent    The StatsEvent object containing the encoded buffer of data to write.
-     * @hide
      */
     @SystemApi
     public static void write(@NonNull final StatsEvent statsEvent) {

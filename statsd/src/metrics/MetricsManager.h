@@ -16,11 +16,14 @@
 
 #pragma once
 
+#include <gtest/gtest_prod.h>
+
 #include <unordered_map>
 
 #include "anomaly/AlarmMonitor.h"
 #include "anomaly/AlarmTracker.h"
 #include "anomaly/AnomalyTracker.h"
+#include "async/AsyncTaskQueue.h"
 #include "condition/ConditionTracker.h"
 #include "config/ConfigKey.h"
 #include "config/ConfigMetadataProvider.h"
@@ -33,6 +36,7 @@
 #include "packages/UidMap.h"
 #include "src/statsd_config.pb.h"
 #include "src/statsd_metadata.pb.h"
+#include "state/StateManager.h"
 
 namespace android {
 namespace os {
@@ -47,13 +51,16 @@ public:
                    const int64_t currentTimeNs, const sp<UidMap>& uidMap,
                    const sp<StatsPullerManager>& pullerManager,
                    const sp<AlarmMonitor>& anomalyAlarmMonitor,
-                   const sp<AlarmMonitor>& periodicAlarmMonitor);
+                   const sp<AlarmMonitor>& periodicAlarmMonitor,
+                   const sp<StateManager>& globalStateManager,
+                   const sp<AsyncTaskQueue>& asyncTaskQueue);
 
     virtual ~MetricsManager();
 
     bool updateConfig(const StatsdConfig& config, int64_t timeBaseNs, const int64_t currentTimeNs,
                       const sp<AlarmMonitor>& anomalyAlarmMonitor,
-                      const sp<AlarmMonitor>& periodicAlarmMonitor);
+                      const sp<AlarmMonitor>& periodicAlarmMonitor,
+                      const sp<StateManager>& globalStateManager);
 
     // Return whether the configuration is valid.
     bool isConfigValid() const;
@@ -138,9 +145,13 @@ public:
                               std::set<int32_t>& usedUids,
                               android::util::ProtoOutputStream* protoOutput);
 
-    // Computes the total byte size of all metrics managed by a single config source.
-    // Does not change the state.
-    virtual size_t byteSize();
+    struct ByteSizeInfo {
+        size_t totalBytes = 0;
+        int64_t maxMetricId = 0;
+        size_t maxMetricBytes = 0;
+    };
+
+    virtual ByteSizeInfo getByteSizeInfo();
 
     // Returns whether or not this config is active.
     // The config is active if any metric in the config is active.
@@ -203,6 +214,8 @@ private:
 
     sp<UidMap> mUidMap;
 
+    sp<AsyncTaskQueue> mAsyncTaskQueue;
+
     bool mHashStringsInReport = false;
     bool mVersionStringsInReport = false;
     bool mInstallerInReport = false;
@@ -213,6 +226,8 @@ private:
 
     int64_t mLastReportTimeNs;
     int64_t mLastReportWallClockNs;
+
+    FRIEND_TEST(ScopedStateE2eTest, TestScopedState);
 
     std::unordered_map<InvalidEntityKey, InvalidConfigReason> mInvalidEntities;
 
@@ -317,9 +332,9 @@ private:
 
     std::vector<int> mMetricIndexesWithActivation;
 
-    inline bool checkLogCredentials(const LogEvent& event) const {
-        return mLogSourceHandler->checkLogCredentials(event.GetUid(), event.GetTagId());
-    }
+    sp<StateManager> mScopedStateManager;
+
+    bool checkLogCredentials(const LogEvent& event) const;
 
     void initPullAtomSources();
 
@@ -458,8 +473,14 @@ private:
     FRIEND_TEST(MetricsManagerTest, TestLogSources);
     FRIEND_TEST(MetricsManagerTest, TestCheckLogCredentialsAllowlistedAtom);
     FRIEND_TEST(MetricsManagerTest, TestLogSourcesOnConfigUpdate);
-    FRIEND_TEST(MetricsManagerTest, TestAllowlistedAtomStateTracker);
+    FRIEND_TEST(MetricsManagerTest, TestStateGlobalAtomAllowedFromAnyUid);
     FRIEND_TEST(MetricsManagerTest, TestInvalidEntitiesClearedOnConfigUpdate);
+    FRIEND_TEST(MetricsManagerTest, TestScopedStateManagerInitialization);
+    FRIEND_TEST(MetricsManagerTest, TestScopedStateManagerFiltering);
+    FRIEND_TEST(MetricsManagerTest, TestScopedStateManagerConfigUpdate_Modify);
+    FRIEND_TEST(MetricsManagerTest, TestScopedStateManagerConfigUpdate_Remove);
+    FRIEND_TEST(MetricsManagerTest, TestScopedAndGlobalStateManagerCoexistence);
+    FRIEND_TEST(MetricsManagerTest, TestRejectedAtomsStatsdStats);
     FRIEND_TEST(MetricsManagerTest_SPlus, TestRestrictedMetricsConfig);
     FRIEND_TEST(MetricsManagerTest_SPlus, TestRestrictedMetricsConfigUpdate);
     FRIEND_TEST(MetricsManagerUtilTest, TestSampledMetrics);
@@ -472,6 +493,11 @@ private:
     FRIEND_TEST(StatsLogProcessorTest,
                 TestActivationOnBootMultipleActivationsDifferentActivationTypes);
     FRIEND_TEST(StatsLogProcessorTest, TestActivationsPersistAcrossSystemServerRestart);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetric);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricWithEventLink);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricPreserveRequiredAndExcluded);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricReplaceRequiredAndExcluded);
+    FRIEND_TEST(ConfigUpdateE2eTest, TestJourneyMetricPreserveOutputFilter);
 
     FRIEND_TEST(CountMetricE2eTest, TestInitialConditionChanges);
     FRIEND_TEST(CountMetricE2eTest, TestSlicedState);
@@ -494,8 +520,10 @@ private:
 
     FRIEND_TEST(EventMetricE2eTest, TestSlicedState);
 
+    FRIEND_TEST(ValueMetricE2eTest, TestAsyncPullWithPendingTasks);
     FRIEND_TEST(ValueMetricE2eTest, TestInitialConditionChanges);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents);
+    FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_Async);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_LateAlarm);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_WithActivation);
     FRIEND_TEST(ValueMetricE2eTest, TestInitWithSlicedState);

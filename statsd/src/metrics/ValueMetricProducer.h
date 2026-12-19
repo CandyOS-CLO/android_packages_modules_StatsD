@@ -70,6 +70,7 @@ public:
     struct PullOptions {
         const int pullAtomId;
         const sp<StatsPullerManager>& pullerManager;
+        const std::optional<int64_t> pullIntervalNs;
     };
 
     struct BucketOptions {
@@ -100,9 +101,7 @@ public:
     };
 
     struct StateOptions {
-        const StateLinks& stateLinks;
-        const std::vector<int>& slicedStateAtoms;
-        const std::unordered_map<int, std::unordered_map<int, int64_t>>& stateGroupMap;
+        const StateInfoMap& stateInfoMap;
     };
 
     struct ActivationOptions {
@@ -124,8 +123,9 @@ public:
     }
 
     // Determine if metric needs to pull
-    virtual bool isPullNeeded() const override {
-        return false;
+    bool isPullNeeded() const override {
+        std::lock_guard lock(mMutex);
+        return isPullNeededLocked();
     }
 
     // ValueMetric needs special logic if it's a pulled atom.
@@ -133,6 +133,8 @@ public:
 
     void onStateChanged(int64_t eventTimeNs, int32_t atomId, const HashableDimensionKey& primaryKey,
                         const FieldValue& oldState, const FieldValue& newState) override;
+
+    std::shared_ptr<AsyncToken> prepareForAsyncEvent(const PrepareAsyncParams& params) override;
 
 protected:
     ValueMetricProducer(int64_t metricId, const ConfigKey& key, uint64_t protoHash,
@@ -155,9 +157,10 @@ protected:
 
     void notifyAppUpgradeInternalLocked(const int64_t eventTimeNs) override;
 
-    void onDumpReportLocked(const int64_t dumpTimeNs, const bool includeCurrentPartialBucket,
-                            const bool eraseData, const DumpLatency dumpLatency,
-                            std::set<std::string>* strSet, std::set<int32_t>& usedUids,
+    void onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
+                            const bool includeCurrentPartialBucket, const bool eraseData,
+                            const DumpLatency dumpLatency, std::set<std::string>* strSet,
+                            std::set<int32_t>& usedUids,
                             android::util::ProtoOutputStream* protoOutput) override;
 
     struct DumpProtoFields {
@@ -169,6 +172,12 @@ protected:
         const std::optional<int> conditionCorrectionNsFieldId;
     };
 
+    virtual bool isPullNeededLocked() const {
+        return false;
+    }
+
+    virtual bool useDiff() const = 0;
+
     virtual DumpProtoFields getDumpProtoFields() const = 0;
 
     void clearPastBucketsLocked(const int64_t dumpTimeNs) override;
@@ -176,18 +185,8 @@ protected:
     // ValueMetricProducer internal interface to handle active state change.
     void onActiveStateChangedLocked(const int64_t eventTimeNs, const bool isActive) override;
 
-    virtual void onActiveStateChangedInternalLocked(const int64_t eventTimeNs,
-                                                    const bool isActive) {
-    }
-
     // ValueMetricProducer internal interface to handle condition change.
     void onConditionChangedLocked(const bool condition, int64_t eventTimeNs) override;
-
-    // Only called when mIsActive, the event is NOT too late, and after pulling.
-    virtual void onConditionChangedInternalLocked(const ConditionState oldCondition,
-                                                  const ConditionState newCondition,
-                                                  const int64_t eventTimeNs) {
-    }
 
     // Internal interface to handle sliced condition change.
     void onSlicedConditionMayChangeLocked(bool overallCondition, int64_t eventTime) override;
@@ -233,6 +232,8 @@ protected:
             std::unordered_map<int, std::vector<int>>& activationAtomTrackerToMetricMap,
             std::unordered_map<int, std::vector<int>>& deactivationAtomTrackerToMetricMap,
             std::vector<int>& metricsWithActivation) override;
+
+    void onDecrementAsyncCountLocked(const int64_t timestampNs, bool snapshotted) override;
 
     size_t computeValueBucketSizeLocked(const bool isFullBucket, const MetricDimensionKey& dimKey,
                                         const bool isFirstBucket,
@@ -326,12 +327,23 @@ protected:
     // Save the past buckets and we can clear when the StatsLogReport is dumped.
     std::unordered_map<MetricDimensionKey, std::vector<PastBucket<AggregatedValue>>> mPastBuckets;
 
+    // For pulled metrics, this is always set to true whenever a pull succeeds.
+    // It is set to false when a pull fails, or upon condition change to false.
+    // It is also set to false when the dimension guardrail is hit.
+    // This is used to decide if we have the right base data to compute the
+    // diff against (for diffed) or if we should skip the startup pull (for non-diffed).
+    bool mHasInitialPull = false;
+
+    virtual void resetHasInitialPullLocked() {
+        mHasInitialPull = false;
+    }
+
     const int64_t mMinBucketSizeNs;
 
     // Util function to check whether the specified dimension hits the guardrail.
     bool hitGuardRailLocked(const MetricDimensionKey& newKey) const;
 
-    virtual void pullAndMatchEventsLocked(const int64_t timestampNs) {
+    virtual void pullAndMatchEventsLocked(const int64_t timestampNs, const bool isAsync) {
     }
 
     virtual bool multipleBucketsSkipped(const int64_t numBucketsForward) const = 0;
@@ -375,12 +387,35 @@ protected:
                                  const LogEvent& event, std::vector<Interval>& intervals,
                                  DimExtras& dimExtras) = 0;
 
+    virtual bool shouldPullOnFirstBucketLocked() const {
+        return false;
+    }
+
     // If this is a pulled metric
     inline bool isPulled() const {
         return mPullAtomId != -1;
     }
 
 private:
+    /**
+     * Retrospectively updates the state keys in mDimInfos and toggles the condition timers
+     * in mCurrentSlicedBucket for all tracked dimensions matching the state change primary key.
+     * This is called on state changes for pulled, non-diffed metrics instead of pulling.
+     *
+     * @param primaryKey The primary key of the state change event (e.g., uid).
+     * @param newState The new state value.
+     * @param eventTimeNs The timestamp of the state change event.
+     */
+    void updateTrackedStates(const HashableDimensionKey& primaryKey, const FieldValue& newState,
+                             int64_t eventTimeNs);
+
+    bool shouldPullOnConditionChangedLocked(const ConditionState newCondition,
+                                            const ConditionState oldCondition,
+                                            const int64_t eventTimeNs) const;
+    bool shouldPullOnStateChangedLocked(const int32_t atomId, const FieldValue& oldState,
+                                        const FieldValue& newState,
+                                        const int64_t eventTimeNs) const;
+    bool isPullPreconditionsMetLocked(const int64_t eventTimeNs) const;
 };  // ValueMetricProducer
 
 }  // namespace statsd

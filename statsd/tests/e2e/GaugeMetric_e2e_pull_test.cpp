@@ -13,11 +13,14 @@
 // limitations under the License.
 
 #include <android/binder_interface_utils.h>
+#include <com_android_os_statsd_flags.h>
+#include <flag_macros.h>
 #include <gtest/gtest.h>
 
 #include <vector>
 
 #include "src/StatsLogProcessor.h"
+#include "src/async/AsyncTaskQueue.h"
 #include "src/stats_log_util.h"
 #include "tests/statsd_test_util.h"
 
@@ -26,7 +29,10 @@ namespace os {
 namespace statsd {
 
 using ::ndk::SharedRefBase;
+using std::atomic;
+using std::thread;
 using std::vector;
+namespace flags = com::android::os::statsd::flags;
 
 #ifdef __ANDROID__
 
@@ -79,7 +85,6 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEvents) {
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     int startBucketNum = processor->mMetricsManagers.begin()
                                  ->second->mAllMetricProducers[0]
@@ -91,17 +96,13 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEvents) {
     ASSERT_EQ((size_t)1, processor->mPullerManager->mReceivers.size());
     EXPECT_EQ(bucketSizeNs,
               processor->mPullerManager->mReceivers.begin()->second.front().intervalNs);
-    int64_t& nextPullTimeNs =
-            processor->mPullerManager->mReceivers.begin()->second.front().nextPullTimeNs;
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + bucketSizeNs, nextPullTimeNs);
 
     auto screenOffEvent =
             CreateScreenStateChangedEvent(configAddedTimeNs + 55, android::view::DISPLAY_STATE_OFF);
     processor->OnLogEvent(screenOffEvent.get());
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + bucketSizeNs + 1);
 
     auto screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + bucketSizeNs + 10,
                                                        android::view::DISPLAY_STATE_ON);
@@ -111,27 +112,28 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEvents) {
                                                    android::view::DISPLAY_STATE_OFF);
     processor->OnLogEvent(screenOffEvent.get());
 
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs +
+                                   1);
 
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 4 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs +
+                                   1);
 
     screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 3 * bucketSizeNs + 2,
                                                   android::view::DISPLAY_STATE_ON);
     processor->OnLogEvent(screenOnEvent.get());
 
-    processor->informPullAlarmFired(nextPullTimeNs + 3);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 5 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 4 * bucketSizeNs +
+                                   3);
 
     screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 5 * bucketSizeNs + 1,
                                                    android::view::DISPLAY_STATE_OFF);
     processor->OnLogEvent(screenOffEvent.get());
 
-    processor->informPullAlarmFired(nextPullTimeNs + 2);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 6 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 5 * bucketSizeNs +
+                                   2);
 
-    processor->informPullAlarmFired(nextPullTimeNs + 2);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 6 * bucketSizeNs +
+                                   2);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -222,15 +224,12 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTrigger) {
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     // When creating the config, the gauge metric producer should register the alarm at the
     // end of the current bucket.
     ASSERT_EQ((size_t)1, processor->mPullerManager->mReceivers.size());
     EXPECT_EQ(bucketSizeNs,
               processor->mPullerManager->mReceivers.begin()->second.front().intervalNs);
-    int64_t& nextPullTimeNs =
-            processor->mPullerManager->mReceivers.begin()->second.front().nextPullTimeNs;
 
     auto screenOffEvent =
             CreateScreenStateChangedEvent(configAddedTimeNs + 55, android::view::DISPLAY_STATE_OFF);
@@ -262,7 +261,7 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTrigger) {
     processor->OnLogEvent(screenOffEvent.get());
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
+    processor->forcePullAlarmFired(configAddedTimeNs + bucketSizeNs + 1);
 
     screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + bucketSizeNs + 10,
                                                   android::view::DISPLAY_STATE_ON);
@@ -272,13 +271,13 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTrigger) {
                                                    android::view::DISPLAY_STATE_OFF);
     processor->OnLogEvent(screenOffEvent.get());
 
-    processor->informPullAlarmFired(nextPullTimeNs + 2);
+    processor->forcePullAlarmFired(configAddedTimeNs + bucketSizeNs * 2 + 2);
 
     screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + (3 * bucketSizeNs) + 15,
                                                   android::view::DISPLAY_STATE_ON);
     processor->OnLogEvent(screenOnEvent.get());
 
-    processor->informPullAlarmFired(nextPullTimeNs + 4);
+    processor->forcePullAlarmFired(configAddedTimeNs + bucketSizeNs * 4 + 4);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -342,7 +341,6 @@ TEST(GaugeMetricE2ePulledTest, TestConditionChangeToTrueSamplePulledEvents) {
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     int startBucketNum = processor->mMetricsManagers.begin()
                                  ->second->mAllMetricProducers[0]
@@ -440,7 +438,6 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEvent_LateAlarm) {
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     int startBucketNum = processor->mMetricsManagers.begin()
                                  ->second->mAllMetricProducers[0]
@@ -465,16 +462,15 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEvent_LateAlarm) {
     processor->OnLogEvent(screenOnEvent.get());
 
     // Pulling alarm arrives one bucket size late.
-    processor->informPullAlarmFired(nextPullTimeNs + bucketSizeNs);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs);
 
     screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 3 * bucketSizeNs + 11,
                                                    android::view::DISPLAY_STATE_OFF);
     processor->OnLogEvent(screenOffEvent.get());
 
     // Pulling alarm arrives more than one bucket size late.
-    processor->informPullAlarmFired(nextPullTimeNs + bucketSizeNs + 12);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 5 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 4 * bucketSizeNs +
+                                   12);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -546,12 +542,14 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsWithActivation) {
     StatsdStats::getInstance().reset();
 
     ConfigKey cfgKey;
-    auto processor = CreateStatsLogProcessor(
-            baseTimeNs, configAddedTimeNs, config, cfgKey,
-            {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    auto processor =
+            CreateStatsLogProcessor(baseTimeNs, configAddedTimeNs, config, cfgKey,
+                                    {.asyncTaskQueue = queue,
+                                     .puller = SharedRefBase::make<FakeSubsystemSleepCallback>(),
+                                     .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     const int startBucketNum = processor->mMetricsManagers.begin()
                                        ->second->mAllMetricProducers[0]
@@ -599,9 +597,8 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsWithActivation) {
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
     // Event should not be kept.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);  // 15 mins + 1 ns.
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs, nextPullTimeNs);
-    EXPECT_FALSE(processor->mMetricsManagers.begin()->second->mAllMetricProducers[0]->isActive());
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + bucketSizeNs +
+                                   1);  // 15 mins + 1 ns.
 
     // Activate the metric. A pull occurs upon activation. The event is kept. 1 total
     // 15 mins + 2 ms
@@ -611,12 +608,12 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsWithActivation) {
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->mAllMetricProducers[0]->isActive());
 
     // This event should be kept. 2 total.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);  // 20 mins + 1 ns.
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs +
+                                   1);  // 20 mins + 1 ns.
 
     // This event should be kept. 3 total.
-    processor->informPullAlarmFired(nextPullTimeNs + 2);  // 25 mins + 2 ns.
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 4 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs +
+                                   2);  // 25 mins + 2 ns.
 
     // Create random event to deactivate metric.
     // A pull should not occur here. 3 total.
@@ -628,13 +625,13 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsWithActivation) {
 
     // Event should not be kept. 3 total.
     // 30 mins + 3 ns.
-    processor->informPullAlarmFired(nextPullTimeNs + 3);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 5 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 4 * bucketSizeNs +
+                                   3);
 
     // Event should not be kept. 3 total.
     // 35 mins + 2 ns.
-    processor->informPullAlarmFired(nextPullTimeNs + 2);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 6 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 5 * bucketSizeNs +
+                                   2);
 
     buffer.clear();
     // 40 mins + 10 ns.
@@ -730,7 +727,6 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTriggerWithActivation) {
             baseTimeNs, configAddedTimeNs, config, cfgKey,
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
-    processor->mPullerManager->ForceClearPullerCache();
 
     EXPECT_FALSE(processor->mMetricsManagers.begin()->second->mAllMetricProducers[0]->isActive());
 
@@ -753,7 +749,7 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTriggerWithActivation) {
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
     // Event should not be kept.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);  // 15 mins + 1 ns.
+    processor->forcePullAlarmFired(nextPullTimeNs + 1);  // 15 mins + 1 ns.
     EXPECT_FALSE(processor->mMetricsManagers.begin()->second->mAllMetricProducers[0]->isActive());
 
     // Activate the metric. A pull occurs upon activation. The event is not kept. 0 total
@@ -793,10 +789,10 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTriggerWithActivation) {
     // Condition false but Active true
 
     // This event should not be kept. 1 total.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);  // 20 mins + 1 ns.
+    processor->forcePullAlarmFired(nextPullTimeNs + 1);  // 20 mins + 1 ns.
 
     // This event should not be kept. 1 total.
-    processor->informPullAlarmFired(nextPullTimeNs + 2);  // 25 mins + 2 ns.
+    processor->forcePullAlarmFired(nextPullTimeNs + 2);  // 25 mins + 2 ns.
 
     // A pull occurs upon condition change. The event is kept. 2 total. 1 in bucket
     screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 3 * bucketSizeNs + 50,
@@ -866,7 +862,9 @@ TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTriggerWithActivation) {
                              {(int64_t)(configAddedTimeNs + (3 * bucketSizeNs) + 50)});
 }
 
-TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsNoCondition) {
+TEST_WITH_FLAGS(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsNoCondition,
+                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                    async_pulls))) {
     auto config = CreateStatsdConfig(GaugeMetric::RANDOM_ONE_SAMPLE, /*useCondition=*/false);
 
     int64_t baseTimeNs = getElapsedRealtimeNs();
@@ -880,7 +878,6 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsNoCondition) {
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
     ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
     EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
-    processor->mPullerManager->ForceClearPullerCache();
 
     int startBucketNum = processor->mMetricsManagers.begin()->second->
             mAllMetricProducers[0]->getCurrentBucketNum();
@@ -896,17 +893,17 @@ TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsNoCondition) {
     EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + bucketSizeNs, nextPullTimeNs);
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs, nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + bucketSizeNs + 1);
 
-    processor->informPullAlarmFired(nextPullTimeNs + 4);
-    EXPECT_EQ(baseTimeNs + startBucketNum * bucketSizeNs + 3 * bucketSizeNs,
-              nextPullTimeNs);
+    processor->forcePullAlarmFired(baseTimeNs + startBucketNum * bucketSizeNs + 2 * bucketSizeNs +
+                                   4);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
+
     processor->onDumpReport(cfgKey, configAddedTimeNs + 7 * bucketSizeNs + 10, false, true,
                             ADB_DUMP, FAST, &buffer);
+
     EXPECT_TRUE(buffer.size() > 0);
     EXPECT_TRUE(reports.ParseFromArray(&buffer[0], buffer.size()));
     backfillDimensionPath(&reports);
@@ -1100,7 +1097,7 @@ TEST(GaugeMetricE2ePulledTest, TestGaugeMetricPullProbabilityWithBucketBoundaryA
 
     // Pulling alarm arrives on time and resets the sequential pulling alarm.
     for (int i = 1; i < 31; i++) {
-        processor->informPullAlarmFired(configAddedTimeNs + i * bucketSizeNs);
+        processor->forcePullAlarmFired(configAddedTimeNs + i * bucketSizeNs);
     }
 
     ConfigMetricsReportList reports;
@@ -1387,7 +1384,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
     auto processor = CreateStatsLogProcessor(
             baseTimeNs, configAddedTimeNs, config, cfgKey,
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
-    processor->mPullerManager->ForceClearPullerCache();
 
     // When creating the config, the gauge metric producer should register the alarm at the
     // end of the current bucket.
@@ -1412,7 +1408,7 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
     }
 
     // Pulling alarm arrives on time and reset the sequential pulling alarm.
-    processor->informPullAlarmFired(nextPullTimeNs + 1);
+    processor->forcePullAlarmFired(nextPullTimeNs + 1);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -1430,7 +1426,7 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
     sortMetricDataByDimensionsValue(reports.reports(0).metrics(0).gauge_metrics(), &gaugeMetrics);
     EXPECT_EQ((int)gaugeMetrics.data_size(), 4);
 
-    // Data 0, StateTracker::kStateUnknown, subsystem_name_1
+    // Data 0, kStateUnknown, subsystem_name_1
     auto data = gaugeMetrics.data(0);
     EXPECT_EQ(data.dimensions_in_what().field(), ATOM_TAG);
     ASSERT_EQ(data.dimensions_in_what().value_tuple().dimensions_value_size(), 1);
@@ -1441,7 +1437,7 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
     ASSERT_EQ(data.bucket_info_size(), 1);
     ASSERT_EQ(data.slice_by_state_size(), 1);
     EXPECT_EQ(data.slice_by_state(0).atom_id(), SCREEN_STATE_ATOM_ID);
-    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* StateTracker::kStateUnknown */);
+    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* kStateUnknown */);
     ValidateGaugeBucketTimes(data.bucket_info(0),
                              /*startTimeNs=*/configAddedTimeNs,
                              /*endTimeNs=*/configAddedTimeNs + bucketSizeNs,
@@ -1461,11 +1457,11 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
                              /*eventTimesNs=*/
                              {(int64_t)(configAddedTimeNs + bucketSizeNs + 1)});
 
-    // Data 2, StateTracker::kStateUnknown, subsystem_name_2
+    // Data 2, kStateUnknown, subsystem_name_2
     data = gaugeMetrics.data(2);
     EXPECT_EQ(data.dimensions_in_what().value_tuple().dimensions_value(0).value_str(),
               "subsystem_name_2");
-    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* StateTracker::kStateUnknown */);
+    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* kStateUnknown */);
     ValidateGaugeBucketTimes(data.bucket_info(0),
                              /*startTimeNs=*/configAddedTimeNs,
                              /*endTimeNs=*/configAddedTimeNs + bucketSizeNs,
@@ -1483,7 +1479,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStates) {
                              /*endTimeNs=*/configAddedTimeNs + 2 * bucketSizeNs,
                              /*eventTimesNs=*/
                              {(int64_t)(configAddedTimeNs + bucketSizeNs + 1)});
-    StateManager::getInstance().clear();
 }
 
 TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithTriggerAndCondition) {
@@ -1512,7 +1507,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithTriggerAndCondition) {
     auto processor = CreateStatsLogProcessor(
             baseTimeNs, configAddedTimeNs, config, cfgKey,
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
-    processor->mPullerManager->ForceClearPullerCache();
 
     std::vector<std::unique_ptr<LogEvent>> events;
     // First Bucket
@@ -1593,7 +1587,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithTriggerAndCondition) {
                              /*endTimeNs=*/configAddedTimeNs + 2 * bucketSizeNs,
                              /*eventTimesNs=*/
                              {(int64_t)(configAddedTimeNs + bucketSizeNs + 50)});
-    StateManager::getInstance().clear();
 }
 
 TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithMapAndTrigger) {
@@ -1618,7 +1611,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithMapAndTrigger) {
     auto processor = CreateStatsLogProcessor(
             baseTimeNs, configAddedTimeNs, config, cfgKey,
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
-    processor->mPullerManager->ForceClearPullerCache();
 
     std::vector<std::unique_ptr<LogEvent>> events;
     // First Bucket
@@ -1666,12 +1658,12 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithMapAndTrigger) {
     // (subsystem_name_1, subsystem_name_2). The latter 3 are same as the first 3 but for
     // subsystem_name_2
 
-    // Data 0, StateTracker::kStateUnknown, subsystem_name_1
+    // Data 0, kStateUnknown, subsystem_name_1
     auto data = gaugeMetrics.data(0);
     EXPECT_EQ(data.dimensions_in_what().value_tuple().dimensions_value(0).value_str(),
               "subsystem_name_1");
     ASSERT_EQ(data.bucket_info_size(), 1);
-    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* StateTracker::kStateUnknown */);
+    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* kStateUnknown */);
     // First Bucket
     ValidateGaugeBucketTimes(data.bucket_info(0),
                              /*startTimeNs=*/configAddedTimeNs,
@@ -1711,7 +1703,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithMapAndTrigger) {
             /*endTimeNs=*/configAddedTimeNs + bucketSizeNs,
             /*eventTimesNs=*/
             {(int64_t)(configAddedTimeNs + 160), (int64_t)(configAddedTimeNs + 210)});
-    StateManager::getInstance().clear();
 }
 
 TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithPrimaryFieldsAndTrigger) {
@@ -1756,7 +1747,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithPrimaryFieldsAndTrigger) {
     auto processor = CreateStatsLogProcessor(baseTimeNs, configAddedTimeNs, config, cfgKey,
                                              {.puller = SharedRefBase::make<FakeCpuTimeCallback>(),
                                               .pullAtomId = util::CPU_TIME_PER_UID});
-    processor->mPullerManager->ForceClearPullerCache();
 
     std::vector<std::unique_ptr<LogEvent>> events;
     // First Bucket
@@ -1848,12 +1838,12 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithPrimaryFieldsAndTrigger) {
                              /*eventTimesNs=*/
                              {(int64_t)(configAddedTimeNs + 250)});
 
-    // Data 2, StateTracker::kStateUnknown, UID 2
+    // Data 2, kStateUnknown, UID 2
     data = gaugeMetrics.data(2);
     EXPECT_EQ(data.dimensions_in_what().value_tuple().dimensions_value(0).value_int(),
               2 /* uid value */);
     ASSERT_EQ(data.bucket_info_size(), 1);
-    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* StateTracker::kStateUnknown */);
+    EXPECT_EQ(data.slice_by_state(0).value(), -1 /* kStateUnknown */);
     // First Bucket
     ValidateGaugeBucketTimes(data.bucket_info(0),
                              /*startTimeNs=*/configAddedTimeNs,
@@ -1895,7 +1885,6 @@ TEST(GaugeMetricE2ePulledTest, TestSliceByStatesWithPrimaryFieldsAndTrigger) {
                              /*endTimeNs=*/configAddedTimeNs + 2 * bucketSizeNs,
                              /*eventTimesNs=*/
                              {(int64_t)(configAddedTimeNs + bucketSizeNs + 220)});
-    StateManager::getInstance().clear();
 }
 
 TEST(GaugeMetricE2ePulledTest, TestFieldFilterOmit) {
@@ -1916,7 +1905,7 @@ TEST(GaugeMetricE2ePulledTest, TestFieldFilterOmit) {
             baseTimeNs, configAddedTimeNs, config, cfgKey,
             {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
 
-    processor->informPullAlarmFired(baseTimeNs + bucketSizeNs * 2 + 1);
+    processor->forcePullAlarmFired(baseTimeNs + bucketSizeNs * 2 + 1);
 
     ConfigMetricsReportList reports;
     vector<uint8_t> buffer;
@@ -1941,6 +1930,98 @@ TEST(GaugeMetricE2ePulledTest, TestFieldFilterOmit) {
     EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().count(), 1);
     EXPECT_GT(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 0);
 }
+TEST_WITH_FLAGS(GaugeMetricE2ePulledTest, TestConditionChangeToTrueSamplePulledEvents_Async,
+                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
+                                                    async_pulls))) {
+    auto config = CreateStatsdConfig(GaugeMetric::CONDITION_CHANGE_TO_TRUE);
+    int64_t baseTimeNs = getElapsedRealtimeNs();
+    int64_t configAddedTimeNs = 10 * 60 * NS_PER_SEC + baseTimeNs;
+    int64_t bucketSizeNs = TimeUnitToBucketSizeInMillis(config.gauge_metric(0).bucket()) * 1000000;
+
+    ConfigKey cfgKey;
+    auto processor = CreateStatsLogProcessor(
+            baseTimeNs, configAddedTimeNs, config, cfgKey,
+            {.puller = SharedRefBase::make<FakeSubsystemSleepCallback>(), .pullAtomId = ATOM_TAG});
+    ASSERT_EQ(processor->mMetricsManagers.size(), 1u);
+    EXPECT_TRUE(processor->mMetricsManagers.begin()->second->isConfigValid());
+
+    auto screenOffEvent =
+            CreateScreenStateChangedEvent(configAddedTimeNs + 55, android::view::DISPLAY_STATE_OFF);
+    // Pull due to condition changed to true
+    processor->OnLogEvent(screenOffEvent.get());
+
+    auto screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + bucketSizeNs + 10,
+                                                       android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(screenOnEvent.get());
+
+    screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + bucketSizeNs + 100,
+                                                   android::view::DISPLAY_STATE_OFF);
+    // Pull due to condition changed to true
+    processor->OnLogEvent(screenOffEvent.get());
+
+    screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 3 * bucketSizeNs + 2,
+                                                  android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(screenOnEvent.get());
+
+    screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 5 * bucketSizeNs + 1,
+                                                   android::view::DISPLAY_STATE_OFF);
+    // Pull due to condition changed to true
+    processor->OnLogEvent(screenOffEvent.get());
+
+    screenOnEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 5 * bucketSizeNs + 3,
+                                                  android::view::DISPLAY_STATE_ON);
+    processor->OnLogEvent(screenOnEvent.get());
+
+    screenOffEvent = CreateScreenStateChangedEvent(configAddedTimeNs + 5 * bucketSizeNs + 10,
+                                                   android::view::DISPLAY_STATE_OFF);
+    // Pull due to condition changed to true
+    processor->OnLogEvent(screenOffEvent.get());
+
+    ConfigMetricsReportList reports;
+    vector<uint8_t> buffer;
+    processor->onDumpReport(cfgKey, configAddedTimeNs + 8 * bucketSizeNs + 10, false, true,
+                            ADB_DUMP, FAST, &buffer);
+    EXPECT_TRUE(buffer.size() > 0);
+    EXPECT_TRUE(reports.ParseFromArray(&buffer[0], buffer.size()));
+    backfillDimensionPath(&reports);
+    backfillStringInReport(&reports);
+    backfillStartEndTimestamp(&reports);
+    backfillAggregatedAtoms(&reports);
+    ASSERT_EQ(1, reports.reports_size());
+    ASSERT_EQ(1, reports.reports(0).metrics_size());
+    StatsLogReport::GaugeMetricDataWrapper gaugeMetrics;
+    sortMetricDataByDimensionsValue(reports.reports(0).metrics(0).gauge_metrics(), &gaugeMetrics);
+    ASSERT_EQ((int)gaugeMetrics.data_size(), 2);
+
+    auto data = gaugeMetrics.data(0);
+    EXPECT_EQ(ATOM_TAG, data.dimensions_in_what().field());
+    ASSERT_EQ(1, data.dimensions_in_what().value_tuple().dimensions_value_size());
+    EXPECT_EQ(1 /* subsystem name field */,
+              data.dimensions_in_what().value_tuple().dimensions_value(0).field());
+    EXPECT_FALSE(data.dimensions_in_what().value_tuple().dimensions_value(0).value_str().empty());
+    ASSERT_EQ(3, data.bucket_info_size());
+
+    ValidateGaugeBucketTimes(data.bucket_info(0), configAddedTimeNs,
+                             configAddedTimeNs + bucketSizeNs, {configAddedTimeNs + 55});
+    EXPECT_TRUE(data.bucket_info(2).atom(1).subsystem_sleep_state().subsystem_name().empty());
+    EXPECT_EQ(data.bucket_info(0).atom(0).subsystem_sleep_state().time_millis(), 101);
+
+    ValidateGaugeBucketTimes(data.bucket_info(1), configAddedTimeNs + bucketSizeNs,
+                             configAddedTimeNs + 2 * bucketSizeNs,
+                             {configAddedTimeNs + bucketSizeNs + 100});
+    EXPECT_TRUE(data.bucket_info(2).atom(1).subsystem_sleep_state().subsystem_name().empty());
+    EXPECT_EQ(data.bucket_info(1).atom(0).subsystem_sleep_state().time_millis(), 401);
+
+    ValidateGaugeBucketTimes(
+            data.bucket_info(2), configAddedTimeNs + 5 * bucketSizeNs,
+            configAddedTimeNs + 6 * bucketSizeNs,
+            {configAddedTimeNs + 5 * bucketSizeNs + 1, configAddedTimeNs + 5 * bucketSizeNs + 10});
+    EXPECT_TRUE(data.bucket_info(2).atom(1).subsystem_sleep_state().subsystem_name().empty());
+    EXPECT_EQ(data.bucket_info(2).atom(0).subsystem_sleep_state().time_millis(), 901);
+    EXPECT_TRUE(data.bucket_info(2).atom(1).subsystem_sleep_state().subsystem_name().empty());
+    EXPECT_EQ(data.bucket_info(2).atom(1).subsystem_sleep_state().time_millis(), 1601);
+}
+
 #else
 GTEST_LOG_(INFO) << "This test does nothing.\n";
 #endif

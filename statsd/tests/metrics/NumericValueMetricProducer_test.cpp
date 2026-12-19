@@ -25,12 +25,14 @@
 #include "src/FieldValue.h"
 #include "src/matchers/SimpleAtomMatchingTracker.h"
 #include "src/metrics/MetricProducer.h"
+#include "src/state/StateManager.h"
 #include "src/stats_log_util.h"
 #include "tests/statsd_test_util.h"
 
 using namespace testing;
 using android::sp;
 using std::make_shared;
+using std::map;
 using std::nullopt;
 using std::optional;
 using std::set;
@@ -107,15 +109,47 @@ StatsLogReport onDumpReport(sp<NumericValueMetricProducer>& producer, int64_t du
                             bool includeCurrentBucket, DumpLatency dumpLatency) {
     ProtoOutputStream output;
     set<int32_t> usedUids;
-    producer->onDumpReport(dumpTimeNs, includeCurrentBucket, true /*erase data*/, dumpLatency,
-                           nullptr, usedUids, &output);
+    producer->onDumpReport(dumpTimeNs, 0 /*wallClockNs*/, includeCurrentBucket, true /*erase data*/,
+                           dumpLatency, nullptr, usedUids, &output);
     return outputStreamToProto(&output);
+}
+
+void pullAlarmAsync(const sp<NumericValueMetricProducer>& producer, int64_t timestamp,
+                    const vector<shared_ptr<LogEvent>>& allData, PullResult pullResult) {
+    PrepareAsyncParams asyncParams;
+    asyncParams.elapsedTimestampNs = timestamp;
+    asyncParams.params = PullAlarmFiredParams{};
+    std::shared_ptr<AsyncToken> token = producer->prepareForAsyncEvent(asyncParams);
+    producer->onDataPulled(allData, pullResult, timestamp);
+}
+
+void conditionChangedAsync(const sp<NumericValueMetricProducer>& producer, int64_t timestamp,
+                           bool isConditionMet) {
+    PrepareAsyncParams asyncParams;
+    asyncParams.elapsedTimestampNs = timestamp;
+    asyncParams.params = ConditionChangedParams{.isConditionMet = isConditionMet};
+    std::shared_ptr<AsyncToken> token = producer->prepareForAsyncEvent(asyncParams);
+    producer->onConditionChanged(isConditionMet, timestamp);
 }
 
 }  // anonymous namespace
 
 class NumericValueMetricProducerTestHelper {
 public:
+    static StateInfoMap createStateInfoMap(const sp<StateManager>& stateManager, int32_t atomId,
+                                           const FieldMatcher* fieldsInWhat = nullptr,
+                                           const FieldMatcher* fieldsInState = nullptr) {
+        StateInfo stateInfo;
+        stateInfo.tracker = stateManager->addStateTracker(atomId);
+        if (fieldsInWhat != nullptr) {
+            translateFieldMatcher(*fieldsInWhat, &stateInfo.metricFields);
+        }
+        if (fieldsInState != nullptr) {
+            translateFieldMatcher(*fieldsInState, &stateInfo.stateFields);
+        }
+        return {{atomId, stateInfo}};
+    }
+
     static sp<NumericValueMetricProducer> createValueProducerNoConditions(
             sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric,
             const int pullAtomId = tagId) {
@@ -130,23 +164,22 @@ public:
     }
 
     static sp<NumericValueMetricProducer> createValueProducerWithState(
-            sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric,
-            vector<int32_t> slicedStateAtoms,
-            unordered_map<int, unordered_map<int, int64_t>> stateGroupMap,
-            const int pullAtomId = tagId) {
+            sp<MockStatsPullerManager>& pullerManager, const StateInfoMap& stateInfoMap,
+            ValueMetric& metric, const int pullAtomId = tagId) {
         return createValueProducer(pullerManager, metric, pullAtomId,
-                                   /*conditionAfterFirstBucketPrepared=*/nullopt, slicedStateAtoms,
-                                   stateGroupMap);
+                                   /*conditionAfterFirstBucketPrepared=*/nullopt, bucketStartTimeNs,
+                                   bucketStartTimeNs,
+                                   /* eventMatcherWizard=*/nullptr, stateInfoMap);
     }
 
     static sp<NumericValueMetricProducer> createValueProducerWithConditionAndState(
-            sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric,
-            vector<int32_t> slicedStateAtoms,
-            unordered_map<int, unordered_map<int, int64_t>> stateGroupMap,
-            ConditionState conditionAfterFirstBucketPrepared, const int pullAtomId = tagId) {
+            sp<MockStatsPullerManager>& pullerManager, const StateInfoMap& stateInfoMap,
+            ValueMetric& metric, ConditionState conditionAfterFirstBucketPrepared,
+            const int pullAtomId = tagId) {
         return createValueProducer(pullerManager, metric, pullAtomId,
-                                   conditionAfterFirstBucketPrepared, slicedStateAtoms,
-                                   stateGroupMap);
+                                   conditionAfterFirstBucketPrepared, bucketStartTimeNs,
+                                   bucketStartTimeNs,
+                                   /* eventMatcherWizard=*/nullptr, stateInfoMap);
     }
 
     static sp<NumericValueMetricProducer> createValueProducerWithSampling(
@@ -154,7 +187,7 @@ public:
             const int pullAtomId = tagId) {
         sp<NumericValueMetricProducer> valueProducer = createValueProducer(
                 pullerManager, metric, pullAtomId, /*conditionAfterFirstBucketPrepared=*/nullopt,
-                /*slicedStateAtoms=*/{}, /*stateGroupMap=*/{}, bucketStartTimeNs, bucketStartTimeNs,
+                bucketStartTimeNs, bucketStartTimeNs,
                 /*eventMatcherWizard=*/nullptr);
 
         SamplingInfo samplingInfo;
@@ -168,32 +201,30 @@ public:
     static sp<NumericValueMetricProducer> createValueProducerWithBucketParams(
             sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric,
             const int64_t timeBaseNs, const int64_t startTimeNs, const int pullAtomId = tagId) {
-        return createValueProducer(
-                pullerManager, metric, pullAtomId, /*conditionAfterFirstBucketPrepared=*/nullopt,
-                /*slicedStateAtoms=*/{}, /*stateGroupMap=*/{}, timeBaseNs, startTimeNs);
+        return createValueProducer(pullerManager, metric, pullAtomId,
+                                   /*conditionAfterFirstBucketPrepared=*/nullopt, timeBaseNs,
+                                   startTimeNs);
     }
 
     static sp<NumericValueMetricProducer> createValueProducerWithEventMatcherWizard(
             sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric,
             const sp<EventMatcherWizard>& eventMatcherWizard, const int pullAtomId = tagId) {
         return createValueProducer(pullerManager, metric, pullAtomId,
-                                   /*conditionAfterFirstBucketPrepared=*/nullopt,
-                                   /*slicedStateAtoms=*/{}, /*stateGroupMap=*/{}, bucketStartTimeNs,
+                                   /*conditionAfterFirstBucketPrepared=*/nullopt, bucketStartTimeNs,
                                    bucketStartTimeNs, eventMatcherWizard);
     }
 
     static sp<NumericValueMetricProducer> createValueProducer(
             sp<MockStatsPullerManager>& pullerManager, ValueMetric& metric, const int pullAtomId,
             optional<ConditionState> conditionAfterFirstBucketPrepared = nullopt,
-            vector<int32_t> slicedStateAtoms = {},
-            unordered_map<int, unordered_map<int, int64_t>> stateGroupMap = {},
             const int64_t timeBaseNs = bucketStartTimeNs,
             const int64_t startTimeNs = bucketStartTimeNs,
-            sp<EventMatcherWizard> eventMatcherWizard = nullptr) {
+            sp<EventMatcherWizard> eventMatcherWizard = nullptr,
+            const StateInfoMap& stateInfoMap = {}) {
         sp<NumericValueMetricProducer> valueProducer = createNumericValueMetricProducer(
                 pullerManager, metric, tagId, pullAtomId != -1, kConfigKey, protoHash, timeBaseNs,
-                startTimeNs, logEventMatcherIndex, conditionAfterFirstBucketPrepared,
-                slicedStateAtoms, stateGroupMap, eventMatcherWizard);
+                startTimeNs, logEventMatcherIndex, stateInfoMap, conditionAfterFirstBucketPrepared,
+                eventMatcherWizard);
 
         valueProducer->prepareFirstBucket();
         if (conditionAfterFirstBucketPrepared) {
@@ -329,7 +360,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsNoCondition) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is flushed
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // dimInfos holds the base
@@ -343,7 +374,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsNoCondition) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 23));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is cleared
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // dimInfos holds the base
@@ -358,7 +389,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsNoCondition) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs + 1, 36));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is cleared
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // dimInfos holds the base
@@ -405,7 +436,7 @@ TEST_P(NumericValueMetricProducerTest_PartialBucket, TestPartialBucketCreated) {
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 10, 2));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Partial buckets created in 2nd bucket.
     switch (GetParam()) {
@@ -454,7 +485,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsWithFiltering) {
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 3, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is cleared
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // dimInfos holds the base
@@ -468,14 +499,14 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsWithFiltering) {
 
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket3StartTimeNs + 1, 4, 23));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // No new data seen, so data has been cleared.
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket4StartTimeNs + 1, 3, 36));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -505,7 +536,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeAbsoluteValueOnReset) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is cleared
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // dimInfos holds the base
@@ -519,7 +550,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeAbsoluteValueOnReset) {
     allData.clear();
     // 10 is less than 11, so we reset and keep 10 as the value.
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since the bucket is flushed.
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -531,7 +562,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeAbsoluteValueOnReset) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs + 1, 36));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -558,7 +589,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeZeroOnReset) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is cleared
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     // mDimInfos holds the base
@@ -572,7 +603,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeZeroOnReset) {
     allData.clear();
     // 10 is less than 11, so we reset. 10 only updates the base.
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -582,7 +613,7 @@ TEST(NumericValueMetricProducerTest, TestPulledEventsTakeZeroOnReset) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs + 1, 36));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -627,7 +658,7 @@ TEST(NumericValueMetricProducerTest, TestEventsWithNonSlicedCondition) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
 
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -644,7 +675,7 @@ TEST(NumericValueMetricProducerTest, TestEventsWithNonSlicedCondition) {
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {10}, {bucketSizeNs - 8}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
 
@@ -654,7 +685,7 @@ TEST(NumericValueMetricProducerTest, TestEventsWithNonSlicedCondition) {
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(110, curBase.getValue<int64_t>());
 
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 1, false);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {10}, {bucketSizeNs - 8}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
 
@@ -667,7 +698,7 @@ TEST(NumericValueMetricProducerTest, TestEventsWithNonSlicedCondition) {
     EXPECT_EQ(20, curInterval.aggregate.getValue<int64_t>());
     EXPECT_FALSE(curBase.hasValue());
 
-    valueProducer->onConditionChanged(true, bucket3StartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucket3StartTimeNs + 1, true);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {10, 20}, {bucketSizeNs - 8, 1},
                                     {0, 0}, {bucketStartTimeNs, bucket2StartTimeNs},
                                     {bucket2StartTimeNs, bucket3StartTimeNs});
@@ -757,7 +788,7 @@ TEST_P(NumericValueMetricProducerTest_PartialBucket, TestPulledValue) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 100));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 
     switch (GetParam()) {
@@ -775,7 +806,7 @@ TEST_P(NumericValueMetricProducerTest_PartialBucket, TestPulledValue) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 150));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     EXPECT_EQ(bucket3StartTimeNs, valueProducer->mCurrentBucketStartTimeNs);
     EXPECT_EQ(2, valueProducer->getCurrentBucketNum());
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {20, 30},
@@ -803,7 +834,7 @@ TEST(NumericValueMetricProducerTest, TestPulledWithAppUpgradeDisabled) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 100));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
 
@@ -836,9 +867,9 @@ TEST_P(NumericValueMetricProducerTest_PartialBucket, TestPulledValueWhileConditi
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 1, true);
 
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs - 100);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs - 100, false);
     EXPECT_FALSE(valueProducer->mCondition);
 
     int64_t partialBucketSplitTimeNs = bucket2StartTimeNs - 50;
@@ -930,7 +961,7 @@ TEST(NumericValueMetricProducerTest, TestPushedEventsWithCondition) {
     // has 1 slice
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 
-    valueProducer->onConditionChangedLocked(true, bucketStartTimeNs + 15);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 15, true);
 
     LogEvent event2(/*uid=*/0, /*pid=*/0);
     CreateRepeatedValueLogEvent(&event2, tagId, bucketStartTimeNs + 20, 20);
@@ -952,7 +983,7 @@ TEST(NumericValueMetricProducerTest, TestPushedEventsWithCondition) {
     curInterval = valueProducer->mCurrentSlicedBucket.begin()->second.intervals[0];
     EXPECT_EQ(50, curInterval.aggregate.getValue<int64_t>());
 
-    valueProducer->onConditionChangedLocked(false, bucketStartTimeNs + 35);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 35, false);
 
     LogEvent event4(/*uid=*/0, /*pid=*/0);
     CreateRepeatedValueLogEvent(&event4, tagId, bucketStartTimeNs + 40, 40);
@@ -1106,10 +1137,10 @@ TEST(NumericValueMetricProducerTest, TestAnomalyDetectionMultipleBucketsSkipped)
     sp<AnomalyTracker> anomalyTracker =
             valueProducer->addAnomalyTracker(alert, alarmMonitor, UPDATE_NEW, bucketStartTimeNs);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 1, true);
 
     // multiple buckets should be skipped here.
-    valueProducer->onConditionChanged(false, bucket3StartTimeNs + 100);
+    conditionChangedAsync(valueProducer, bucket3StartTimeNs + 100, false);
 
     // No alert is fired when multiple buckets are skipped.
     EXPECT_EQ(anomalyTracker->getRefractoryPeriodEndsSec(DEFAULT_METRIC_DIMENSION_KEY), 0U);
@@ -1130,7 +1161,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryNoCondition) {
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is finished
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -1144,7 +1175,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryNoCondition) {
     // pull 2 at correct time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 23));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // empty since bucket is finished
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -1161,7 +1192,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryNoCondition) {
     // The new bucket is back to normal.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket6StartTimeNs + 1, 36));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket6StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket6StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -1216,7 +1247,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
 
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -1230,7 +1261,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition) {
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
 
     // pull on bucket boundary come late, condition change happens before it
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 1, false);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
@@ -1241,8 +1272,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition) {
     // Now the alarm is delivered.
     // since the condition turned to off before this pull finish, it has no effect
     vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_NOT_NEEDED);
 
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {20}, {bucketSizeNs - 8}, {1},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
@@ -1290,7 +1320,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition2) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
 
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -1304,7 +1334,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition2) {
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
 
     // pull on bucket boundary come late, condition change happens before it
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 1, false);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {20}, {bucketSizeNs - 8}, {1},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
@@ -1313,7 +1343,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition2) {
     EXPECT_FALSE(curBase.hasValue());
 
     // condition changed to true again, before the pull alarm is delivered
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + 25);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 25, true);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {20}, {bucketSizeNs - 8}, {1},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -1328,7 +1358,8 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition2) {
     // for the new bucket since it was just pulled.
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 50, 140));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 50);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 50, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -1343,7 +1374,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundaryWithCondition2) {
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 160));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     assertPastBucketValuesSingleKey(
             valueProducer->mPastBuckets, {20, 30}, {bucketSizeNs - 8, bucketSizeNs - 24}, {1, -1},
@@ -1728,7 +1759,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBase) {
     EXPECT_TRUE(base1.is<int64_t>());
     EXPECT_EQ(3, base1.getValue<int64_t>());
     EXPECT_EQ(0, interval1.sampleSize);
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
     vector<shared_ptr<LogEvent>> allData;
 
@@ -1736,7 +1767,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBase) {
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 2, 4));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     EXPECT_TRUE(base1.is<int64_t>());
@@ -1794,7 +1825,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBaseWithPullFailures) {
     EXPECT_TRUE(base1.is<int64_t>());
     EXPECT_EQ(3, base1.getValue<int64_t>());
     EXPECT_EQ(0, interval1.sampleSize);
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
     vector<shared_ptr<LogEvent>> allData;
 
@@ -1802,7 +1833,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBaseWithPullFailures) {
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 2, 4));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 1, 11));
 
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     EXPECT_TRUE(base1.is<int64_t>());
@@ -1825,7 +1856,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBaseWithPullFailures) {
     // This pull is incomplete since it's missing dimension 1. Will cause mDimInfos to be trimmed
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket4StartTimeNs + 1, 2, 5));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -1833,13 +1864,13 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBaseWithPullFailures) {
     NumericValue& base3 = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(base3.is<int64_t>());
     EXPECT_EQ(5, base3.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
     ASSERT_EQ(2UL, valueProducer->mPastBuckets.size());
 
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket5StartTimeNs + 1, 2, 13));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket5StartTimeNs + 1, 1, 5));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket5StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket5StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
@@ -1848,7 +1879,7 @@ TEST(NumericValueMetricProducerTest, TestUseZeroDefaultBaseWithPullFailures) {
 
     EXPECT_TRUE(base4.is<int64_t>());
     EXPECT_EQ(5, base4.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
     EXPECT_TRUE(base5.is<int64_t>());
     EXPECT_EQ(13, base5.getValue<int64_t>());
 
@@ -1892,7 +1923,7 @@ TEST(NumericValueMetricProducerTest, TestTrimUnusedDimensionKey) {
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 2, 4));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 1, 11));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
@@ -1918,7 +1949,7 @@ TEST(NumericValueMetricProducerTest, TestTrimUnusedDimensionKey) {
     // next pull somehow did not happen, skip to end of bucket 3
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket4StartTimeNs + 1, 2, 5));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // Only one dimension left. One was trimmed.
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -1933,7 +1964,7 @@ TEST(NumericValueMetricProducerTest, TestTrimUnusedDimensionKey) {
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket5StartTimeNs + 1, 2, 14));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket5StartTimeNs + 1, 1, 14));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket5StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket5StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
@@ -1941,7 +1972,7 @@ TEST(NumericValueMetricProducerTest, TestTrimUnusedDimensionKey) {
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket6StartTimeNs + 1, 1, 19));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket6StartTimeNs + 1, 2, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket6StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket6StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
@@ -1992,7 +2023,7 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailAfterConditionChange
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     NumericValueMetricProducer::Interval& curInterval =
@@ -2003,11 +2034,11 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailAfterConditionChange
     EXPECT_EQ(0, curInterval.sampleSize);
 
     vector<shared_ptr<LogEvent>> allData;
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_FAIL);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     EXPECT_FALSE(curBase.hasValue());
-    EXPECT_EQ(false, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(false, valueProducer->mHasInitialPull);
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(1UL, valueProducer->mSkippedBuckets.size());
 }
@@ -2030,7 +2061,7 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailAfterConditionChange
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
 
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -2043,14 +2074,14 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailAfterConditionChange
     EXPECT_EQ(0, curInterval.sampleSize);
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 20);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 20, false);
 
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     EXPECT_EQ(0, curInterval.sampleSize);
     EXPECT_FALSE(curBase.hasValue());
-    EXPECT_EQ(false, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(false, valueProducer->mHasInitialPull);
 }
 
 TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailBeforeConditionChange) {
@@ -2077,11 +2108,11 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailBeforeConditionChang
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 1, false);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     NumericValueMetricProducer::Interval& curInterval =
@@ -2089,7 +2120,7 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullFailBeforeConditionChang
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_FALSE(curBase.hasValue());
     EXPECT_EQ(0, curInterval.sampleSize);
-    EXPECT_EQ(false, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(false, valueProducer->mHasInitialPull);
 }
 
 TEST(NumericValueMetricProducerTest, TestResetBaseOnPullDelayExceeded) {
@@ -2111,7 +2142,7 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullDelayExceeded) {
                     pullerManager, metric, ConditionState::kFalse);
 
     // Max delay is set to 0 so pull will exceed max delay.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 1, true);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 }
 
@@ -2125,14 +2156,12 @@ TEST(NumericValueMetricProducerTest, TestResetBaseOnPullTooLate) {
 
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducer(
-                    pullerManager, metric, tagId, ConditionState::kFalse,
-                    /*slicedStateAtoms=*/{},
-                    /*stateGroupMap=*/{}, bucket2StartTimeNs, bucket2StartTimeNs,
-                    eventMatcherWizard);
+                    pullerManager, metric, tagId, ConditionState::kFalse, bucket2StartTimeNs,
+                    bucket2StartTimeNs, eventMatcherWizard);
 
     // Event should be skipped since it is from previous bucket.
     // Pull should not be called.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 }
 
@@ -2152,7 +2181,7 @@ TEST(NumericValueMetricProducerTest, TestBaseSetOnConditionChange) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 1);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 1, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     NumericValueMetricProducer::Interval& curInterval =
@@ -2161,7 +2190,7 @@ TEST(NumericValueMetricProducerTest, TestBaseSetOnConditionChange) {
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(100, curBase.getValue<int64_t>());
     EXPECT_EQ(0, curInterval.sampleSize);
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 }
 
 /*
@@ -2191,17 +2220,17 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenOneConditio
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 1, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucketStartTimeNs);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // This will fail and should invalidate the whole bucket since we do not have all the data
     // needed to compute the metric value when the screen was on.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 2);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 3);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 2, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 3, true);
 
     // Bucket end.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 140));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     valueProducer->flushIfNeededLocked(bucket2StartTimeNs + 1);
 
@@ -2212,7 +2241,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenOneConditio
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(140, curBase.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucket2StartTimeNs + 10,
@@ -2258,7 +2287,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenGuardRailHi
                     pullerManager, metric, ConditionState::kFalse);
 
     ASSERT_EQ(false, StatsdStats::getInstance().hasHitDimensionGuardrail(metricId));
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 2);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 2, true);
     EXPECT_EQ(true, valueProducer->mCurrentBucketIsSkipped);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mSkippedBuckets.size());
@@ -2268,7 +2297,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenGuardRailHi
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs + 1, 1, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // First bucket added to mSkippedBuckets after flush.
     ASSERT_EQ(1UL, valueProducer->mSkippedBuckets.size());
@@ -2326,15 +2355,15 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenInitialPull
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 1, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucketStartTimeNs);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs, allData, PullResult::PULL_RESULT_FAIL);
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 2);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 3);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 2, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 3, true);
 
     // Bucket end.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 140));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     valueProducer->flushIfNeededLocked(bucket2StartTimeNs + 1);
 
@@ -2345,7 +2374,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenInitialPull
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(140, curBase.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucket2StartTimeNs + 10000,
@@ -2399,15 +2428,15 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenLastPullFai
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 1, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucketStartTimeNs);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 2);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 3);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 2, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 3, true);
 
     // Bucket end.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 140));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_FAIL);
 
     valueProducer->flushIfNeededLocked(bucket2StartTimeNs + 1);
 
@@ -2417,7 +2446,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenLastPullFai
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_FALSE(curBase.hasValue());
-    EXPECT_EQ(false, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(false, valueProducer->mHasInitialPull);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucket2StartTimeNs + 10000,
@@ -2457,7 +2486,7 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onDataPulled) {
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     EXPECT_EQ(valueProducer->mDimInfos.begin()->second.seenNewData, false);
@@ -2467,7 +2496,7 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onDataPulled) {
     // Bucket 3 empty.
     allData.clear();
     allData.push_back(CreateNoValuesLogEvent(tagId, bucket3StartTimeNs + 1));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     // Data has been trimmed.
     ASSERT_EQ(1UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(1UL, valueProducer->mSkippedBuckets.size());
@@ -2477,7 +2506,7 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onDataPulled) {
     // Bucket 4 start.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs + 1, 150));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(1UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(2UL, valueProducer->mSkippedBuckets.size());
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
@@ -2486,7 +2515,7 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onDataPulled) {
     // Bucket 5 start.
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket5StartTimeNs + 1, 170));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket5StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket5StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     assertPastBucketValuesSingleKey(
             valueProducer->mPastBuckets, {107, 20}, {bucketSizeNs, bucketSizeNs}, {0, 0},
             {bucketStartTimeNs, bucket4StartTimeNs}, {bucket2StartTimeNs, bucket5StartTimeNs});
@@ -2527,7 +2556,7 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onConditionChanged)
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     NumericValueMetricProducer::Interval& curInterval =
@@ -2535,17 +2564,17 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onConditionChanged)
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(0, curInterval.sampleSize);
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 
     // Empty pull.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 20);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 20, false);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
     curInterval = valueProducer->mCurrentSlicedBucket.begin()->second.intervals[0];
     EXPECT_EQ(0, curInterval.sampleSize);
-    EXPECT_EQ(false, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(false, valueProducer->mHasInitialPull);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 30);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 30, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curInterval = valueProducer->mCurrentSlicedBucket.begin()->second.intervals[0];
@@ -2553,17 +2582,17 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onConditionChanged)
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(10, curBase.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 120));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_EQ(120, curBase.getValue<int64_t>());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {110}, {bucketSizeNs - 20}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
 }
@@ -2600,9 +2629,9 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onBucketBoundary) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 11);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 12);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 11, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 12, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     NumericValueMetricProducer::Interval& curInterval =
@@ -2610,12 +2639,12 @@ TEST(NumericValueMetricProducerTest, TestEmptyDataResetsBase_onBucketBoundary) {
     NumericValue curBase = valueProducer->mDimInfos.begin()->second.dimExtras[0];
     EXPECT_TRUE(curBase.is<int64_t>());
     EXPECT_TRUE(curInterval.hasValue());
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 
     // End of bucket
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
@@ -2644,7 +2673,7 @@ TEST(NumericValueMetricProducerTest, TestPartialResetOnBucketBoundaries) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
 
@@ -2652,7 +2681,7 @@ TEST(NumericValueMetricProducerTest, TestPartialResetOnBucketBoundaries) {
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 2));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Key 1 should be removed from mDimInfos since in not present in the most pull.
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
@@ -2661,7 +2690,7 @@ TEST(NumericValueMetricProducerTest, TestPartialResetOnBucketBoundaries) {
     EXPECT_TRUE(baseInfoIter->second.dimExtras[0].is<int64_t>());
     EXPECT_EQ(2, baseInfoIter->second.dimExtras[0].getValue<int64_t>());
 
-    EXPECT_EQ(true, valueProducer->mHasGlobalBase);
+    EXPECT_EQ(true, valueProducer->mHasInitialPull);
 }
 
 TEST_P(NumericValueMetricProducerTest_PartialBucket, TestFullBucketResetWhenLastBucketInvalid) {
@@ -2720,7 +2749,7 @@ TEST_P(NumericValueMetricProducerTest_PartialBucket, TestFullBucketResetWhenLast
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs + 1, 4));
     // Pull fails and arrives late.
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucket3StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs + 1, allData, PullResult::PULL_RESULT_FAIL);
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {9},
                                     {partialBucketSplitTimeNs - bucketStartTimeNs}, {0},
                                     {bucketStartTimeNs}, {partialBucketSplitTimeNs});
@@ -2758,16 +2787,15 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundariesOnConditionChange) {
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kUnknown);
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, false);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 
     // End of first bucket
     vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 4));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_NOT_NEEDED);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
 
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 10, true);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     auto curInterval = valueProducer->mCurrentSlicedBucket.begin()->second.intervals[0];
@@ -2776,7 +2804,7 @@ TEST(NumericValueMetricProducerTest, TestBucketBoundariesOnConditionChange) {
     EXPECT_EQ(5, curBase.getValue<int64_t>());
     EXPECT_EQ(0, curInterval.sampleSize);
 
-    valueProducer->onConditionChanged(false, bucket3StartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucket3StartTimeNs + 10, false);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
 
@@ -2796,11 +2824,11 @@ TEST(NumericValueMetricProducerTest, TestLateOnDataPulledWithoutDiff) {
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 30, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucketStartTimeNs + 30);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs + 30, allData, PullResult::PULL_RESULT_SUCCESS);
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Bucket should have been completed.
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {30}, {bucketSizeNs}, {0},
@@ -2826,11 +2854,11 @@ TEST(NumericValueMetricProducerTest, TestLateOnDataPulledWithDiff) {
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 30, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucketStartTimeNs + 30);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs + 30, allData, PullResult::PULL_RESULT_SUCCESS);
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Bucket should have been completed.
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {19}, {bucketSizeNs}, {0},
@@ -2905,9 +2933,9 @@ TEST(NumericValueMetricProducerTest, TestDataIsNotUpdatedWhenNoConditionChanged)
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 10);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 12);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 12, false);
 
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     auto curInterval = valueProducer->mCurrentSlicedBucket.begin()->second.intervals[0];
@@ -2917,7 +2945,7 @@ TEST(NumericValueMetricProducerTest, TestDataIsNotUpdatedWhenNoConditionChanged)
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_RESULT_SUCCESS);
 
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {2}, {2}, {0}, {bucketStartTimeNs},
                                     {bucket2StartTimeNs});
@@ -2957,22 +2985,22 @@ TEST(NumericValueMetricProducerTest, TestBucketInvalidIfGlobalBaseIsNotSet) {
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 10, true);
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 3, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucketStartTimeNs + 3);
+    pullAlarmAsync(valueProducer, bucketStartTimeNs + 3, allData, PullResult::PULL_RESULT_FAIL);
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_FAIL, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_FAIL);
 
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + 8);
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 8, false);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 10, true);
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 30));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // There was not global base available so all buckets are invalid.
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {}, {}, {}, {}, {});
@@ -3001,7 +3029,7 @@ TEST(NumericValueMetricProducerTest, TestFastDumpWithoutCurrentBucket) {
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, tagId, 2, 2));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     StatsLogReport report = onDumpReport(valueProducer, bucket4StartTimeNs,
                                          false /* include recent buckets */, FAST);
@@ -3058,7 +3086,8 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_withoutCondition) {
 
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 30);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 30, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // Bucket should have been completed.
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {10}, {bucketSizeNs}, {30},
@@ -3074,14 +3103,6 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_withMultipleCondition
 
     sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
     EXPECT_CALL(*pullerManager, Pull(tagId, kConfigKey, _, _))
-            // condition becomes true
-            .WillOnce(Invoke([](int tagId, const ConfigKey&, const int64_t eventTimeNs,
-                                vector<std::shared_ptr<LogEvent>>* data) {
-                EXPECT_EQ(eventTimeNs, bucketStartTimeNs + 8);
-                data->clear();
-                data->push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 30, 10));
-                return true;
-            }))
             // condition becomes false
             .WillOnce(Invoke([](int tagId, const ConfigKey&, const int64_t eventTimeNs,
                                 vector<std::shared_ptr<LogEvent>>* data) {
@@ -3094,8 +3115,8 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_withMultipleCondition
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, false);
     // has one slice
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -3106,10 +3127,15 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_withMultipleCondition
     EXPECT_TRUE(curInterval.hasValue());
     EXPECT_EQ(20, curInterval.aggregate.getValue<int64_t>());
 
-    // Now the alarm is delivered. Condition is off though.
-    vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 110));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    EXPECT_FALSE(valueProducer->isPullNeeded());
+
+    // Now flush the bucket. Condition is off though, so it won't pull.
+    ProtoOutputStream output;
+    std::set<string> strSet;
+    std::set<int32_t> usedUids;
+    valueProducer->onDumpReport(bucket2StartTimeNs, 0 /*wallClockNs*/,
+                                /*include_current_partial_bucket=*/true,
+                                /*erase_data=*/false, FAST, &strSet, usedUids, &output);
 
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {20}, {50 - 8}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
@@ -3124,24 +3150,16 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_bucketBoundaryTrue) {
     metric.set_use_diff(false);
 
     sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
-    EXPECT_CALL(*pullerManager, Pull(tagId, kConfigKey, bucketStartTimeNs + 8, _))
-            // condition becomes true
-            .WillOnce(Invoke([](int tagId, const ConfigKey&, const int64_t,
-                                vector<std::shared_ptr<LogEvent>>* data) {
-                data->clear();
-                data->push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 30, 10));
-                return true;
-            }));
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
 
     // Now the alarm is delivered. Condition is on.
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 30));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {30}, {bucketSizeNs - 8}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
@@ -3160,10 +3178,15 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_bucketBoundaryFalse) 
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    // Now the alarm is delivered. Condition is off though.
-    vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 30));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    EXPECT_FALSE(valueProducer->isPullNeeded());
+
+    // Now flush the bucket. Condition is off though, so it won't pull.
+    ProtoOutputStream output;
+    std::set<string> strSet;
+    std::set<int32_t> usedUids;
+    valueProducer->onDumpReport(bucket2StartTimeNs, 0 /*wallClockNs*/,
+                                /*include_current_partial_bucket=*/true,
+                                /*erase_data=*/false, FAST, &strSet, usedUids, &output);
 
     // Condition was always false.
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {}, {}, {}, {}, {});
@@ -3174,30 +3197,24 @@ TEST(NumericValueMetricProducerTest, TestPulledData_noDiff_withFailure) {
     metric.set_use_diff(false);
 
     sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
-    EXPECT_CALL(*pullerManager, Pull(tagId, kConfigKey, _, _))
-            // condition becomes true
-            .WillOnce(Invoke([](int tagId, const ConfigKey&, const int64_t eventTimeNs,
-                                vector<std::shared_ptr<LogEvent>>* data) {
-                EXPECT_EQ(eventTimeNs, bucketStartTimeNs + 8);
-                data->clear();
-                data->push_back(CreateRepeatedValueLogEvent(tagId, bucketStartTimeNs + 30, 10));
-                return true;
-            }))
-            .WillOnce(Return(false));
+    EXPECT_CALL(*pullerManager, Pull(tagId, kConfigKey, _, _)).WillOnce(Return(false));
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 8);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 8, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, false);
     // First event is skipped because the metric is not diffed, so no entry is created in the map
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
-    // Now the alarm is delivered. Condition is off though.
-    vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 30, 30));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    // Now flush the bucket. Condition is off though, so it won't pull.
+    ProtoOutputStream output;
+    std::set<string> strSet;
+    std::set<int32_t> usedUids;
+    valueProducer->onDumpReport(bucket2StartTimeNs, 0 /*wallClockNs*/,
+                                /*include_current_partial_bucket=*/true,
+                                /*erase_data=*/false, FAST, &strSet, usedUids, &output);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
@@ -3233,7 +3250,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenDumpReportR
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 20);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 20, true);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucketStartTimeNs + 40,
@@ -3278,15 +3295,15 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenConditionEv
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, true);
 
     // Bucket boundary pull.
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Late condition change event.
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs - 100);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs - 100, false);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucket2StartTimeNs + 100,
@@ -3337,18 +3354,19 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenAccumulateE
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, true);
 
     // Bucket boundary pull.
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_RESULT_SUCCESS);
 
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs - 100, 20));
 
     // Late accumulateEvents event.
-    valueProducer->accumulateEvents(allData, bucket2StartTimeNs - 100, bucket2StartTimeNs - 100);
+    valueProducer->accumulateEvents(allData, bucket2StartTimeNs - 100, bucket2StartTimeNs - 100,
+                                    /*isAsync=*/false);
 
     // Check dump report.
     StatsLogReport report = onDumpReport(valueProducer, bucket2StartTimeNs + 100,
@@ -3400,7 +3418,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenConditionUn
                     pullerManager, metric, ConditionState::kUnknown);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucketStartTimeNs + 10000;
@@ -3446,7 +3464,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenPullFailed)
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucketStartTimeNs + 10000;
@@ -3498,10 +3516,10 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestInvalidBucketWhenMultipleBuc
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
 
     // Condition change event that skips forward by three buckets.
-    valueProducer->onConditionChanged(false, bucket4StartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucket4StartTimeNs + 10, false);
     // Ensure data structures are appropriately trimmed when multiple buckets are skipped.
     ASSERT_EQ(valueProducer->mCurrentSlicedBucket.size(), 0);
     ASSERT_EQ(valueProducer->mDimInfos.size(), 1);
@@ -3572,7 +3590,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestBucketDropWhenBucketTooSmall
                     pullerManager, metric, ConditionState::kFalse);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucketStartTimeNs + 9000000;
@@ -3663,11 +3681,11 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestConditionUnknownMultipleBuck
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + 1, 3));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // This bucket is also dropped due to condition unknown.
     int64_t conditionChangeTimeNs = bucket2StartTimeNs + 10 * NS_PER_SEC;
-    valueProducer->onConditionChanged(true, conditionChangeTimeNs);
+    conditionChangedAsync(valueProducer, conditionChangeTimeNs, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucket2StartTimeNs + 15 * NS_PER_SEC;  // 15 seconds
@@ -3741,7 +3759,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop,
 
     // Condition changed event
     int64_t conditionChangeTimeNs = bucketStartTimeNs + 10;
-    valueProducer->onConditionChanged(true, conditionChangeTimeNs);
+    conditionChangedAsync(valueProducer, conditionChangeTimeNs, true);
 
     // App update event.
     int64_t appUpdateTimeNs = bucket2StartTimeNs + 1000;
@@ -3792,7 +3810,7 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestMultipleBucketDropEvents) {
                     pullerManager, metric, ConditionState::kUnknown);
 
     // Condition change event.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucketStartTimeNs + 1000;
@@ -3857,21 +3875,21 @@ TEST(NumericValueMetricProducerTest_BucketDrop, TestMaxBucketDropEvents) {
                     pullerManager, metric, ConditionState::kUnknown);
 
     // First condition change event causes guardrail to be reached.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 10);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 10, true);
 
     // 2-10 condition change events result in failed pulls.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 30);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 70);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 90);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 100);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 150);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 170);
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 190);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 200);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 30, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 70, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 90, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 100, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 150, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 170, false);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 190, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 200, false);
 
     // Condition change event 11
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 220);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 220, true);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucketStartTimeNs + 1000;
@@ -3987,17 +4005,21 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
                         tagId, bucketStartTimeNs + 50 * NS_PER_SEC, 30));
                 return true;
             }));
-
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::SCREEN_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::SCREEN_STATE_CHANGED}, {});
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(SCREEN_STATE_ATOM_ID, valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(SCREEN_STATE_ATOM_ID));
+    globalStateManager->addStateTracker(SCREEN_STATE_ATOM_ID)->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(SCREEN_STATE_ATOM_ID));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -4009,12 +4031,12 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     EXPECT_EQ(3, itBase->second.dimExtras[0].getValue<int64_t>());
     EXPECT_TRUE(itBase->second.hasCurrentState);
     ASSERT_EQ(1, itBase->second.currentState.getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               itBase->second.currentState.getValues()[0].mValue.get<int32_t>());
     // Value for dimension, state key {{}, kStateUnknown}
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_EQ(0, it->second.intervals[0].sampleSize);
     assertConditionTimer(it->second.conditionTimer, true, 0, bucketStartTimeNs);
@@ -4022,7 +4044,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     // Bucket status after screen state change kStateUnknown->ON.
     auto screenEvent = CreateScreenStateChangedEvent(
             bucketStartTimeNs + 5 * NS_PER_SEC, android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4045,7 +4068,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4055,7 +4078,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     // Bucket status after screen state change ON->OFF.
     screenEvent = CreateScreenStateChangedEvent(bucketStartTimeNs + 10 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4087,7 +4111,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4097,7 +4121,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     // Bucket status after screen state change OFF->ON.
     screenEvent = CreateScreenStateChangedEvent(bucketStartTimeNs + 15 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4132,7 +4157,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4171,7 +4196,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     EXPECT_EQ(2, data.bucket_info(0).values(0).value_long());
     EXPECT_EQ(SCREEN_STATE_ATOM_ID, data.slice_by_state(0).atom_id());
     EXPECT_TRUE(data.slice_by_state(0).has_value());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */, data.slice_by_state(0).value());
+    EXPECT_EQ(-1 /* kStateUnknown */, data.slice_by_state(0).value());
     EXPECT_EQ(5 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
 
     // {{}, ON}
@@ -4191,6 +4216,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedState) {
     EXPECT_TRUE(data.slice_by_state(0).has_value());
     EXPECT_EQ(android::view::DisplayStateEnum::DISPLAY_STATE_OFF, data.slice_by_state(0).value());
     EXPECT_EQ(5 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 /*
@@ -4259,15 +4285,21 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
         }
     }
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::SCREEN_STATE_CHANGED);
+    stateInfoMap[SCREEN_STATE_ATOM_ID].groupMap = stateGroupMap[SCREEN_STATE_ATOM_ID];
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::SCREEN_STATE_CHANGED}, stateGroupMap);
+                    pullerManager, stateInfoMap, metric);
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(SCREEN_STATE_ATOM_ID, valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(SCREEN_STATE_ATOM_ID));
+    globalStateManager->addStateTracker(SCREEN_STATE_ATOM_ID)->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(SCREEN_STATE_ATOM_ID));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -4279,12 +4311,12 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     EXPECT_EQ(3, itBase->second.dimExtras[0].getValue<int64_t>());
     EXPECT_TRUE(itBase->second.hasCurrentState);
     ASSERT_EQ(1, itBase->second.currentState.getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               itBase->second.currentState.getValues()[0].mValue.get<int32_t>());
     // Value for dimension, state key {{}, {kStateUnknown}}
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_EQ(0, it->second.intervals[0].sampleSize);
     assertConditionTimer(it->second.conditionTimer, true, 0, bucketStartTimeNs);
@@ -4292,7 +4324,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     // Bucket status after screen state change kStateUnknown->ON.
     auto screenEvent = CreateScreenStateChangedEvent(
             bucketStartTimeNs + 5 * NS_PER_SEC, android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4314,7 +4347,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4325,7 +4358,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     // Both ON and VR are in the same state group, so the base should not change.
     screenEvent = CreateScreenStateChangedEvent(bucketStartTimeNs + 10 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_VR);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4347,7 +4381,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4358,7 +4392,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     // Both ON and VR are in the same state group, so the base should not change.
     screenEvent = CreateScreenStateChangedEvent(bucketStartTimeNs + 12 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4380,7 +4415,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4390,7 +4425,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     // Bucket status after screen state change VR->OFF.
     screenEvent = CreateScreenStateChangedEvent(bucketStartTimeNs + 15 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // Base for dimension key {}
@@ -4422,7 +4458,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     it++;
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     EXPECT_GT(it->second.intervals[0].sampleSize, 0);
     EXPECT_EQ(2, it->second.intervals[0].aggregate.getValue<int64_t>());
@@ -4460,7 +4496,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     EXPECT_EQ(2, report.value_metrics().data(0).bucket_info(0).values(0).value_long());
     EXPECT_EQ(SCREEN_STATE_ATOM_ID, data.slice_by_state(0).atom_id());
     EXPECT_TRUE(data.slice_by_state(0).has_value());
-    EXPECT_EQ(-1 /*StateTracker::kStateUnknown*/, data.slice_by_state(0).value());
+    EXPECT_EQ(-1 /*kStateUnknown*/, data.slice_by_state(0).value());
     EXPECT_EQ(5 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
 
     // {{}, ON GROUP}
@@ -4480,6 +4516,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMap) {
     EXPECT_TRUE(data.slice_by_state(0).has_group_id());
     EXPECT_EQ(screenOffGroup.group_id(), data.slice_by_state(0).group_id());
     EXPECT_EQ(35 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 /*
@@ -4604,15 +4641,20 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, UID_PROCESS_STATE_ATOM_ID, fieldsInWhat, fieldsInState);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {UID_PROCESS_STATE_ATOM_ID}, {});
+                    pullerManager, stateInfoMap, metric);
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(UID_PROCESS_STATE_ATOM_ID, valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(UID_PROCESS_STATE_ATOM_ID));
+    globalStateManager->addStateTracker(UID_PROCESS_STATE_ATOM_ID)->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(UID_PROCESS_STATE_ATOM_ID));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -4622,7 +4664,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     auto uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 20 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncTaskQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
 
@@ -4630,7 +4673,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 40 * NS_PER_SEC, 2 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncTaskQueue);
     ASSERT_EQ(4UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
 
@@ -4638,8 +4682,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs, 1 /*uid*/, 10));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs, 2 /*uid*/, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
-
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_RESULT_SUCCESS);
     // Ensure the MetricDimensionKeys for the current state are kept.
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
@@ -4660,7 +4703,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucket2StartTimeNs + 20 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncTaskQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
 
@@ -4668,7 +4712,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucket2StartTimeNs + 40 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncTaskQueue);
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
 
@@ -4690,7 +4735,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateUidDimension(data.dimensions_in_what(), tagId, 1);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       -1 /*StateTracker::kStateUnknown*/);
+                       -1 /*kStateUnknown*/);
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucket2StartTimeNs, {3},
                         20 * NS_PER_SEC, 0);
 
@@ -4719,7 +4764,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateUidDimension(data.dimensions_in_what(), tagId, 2);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       -1 /*StateTracker::kStateUnknown*/);
+                       -1 /*kStateUnknown*/);
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucket2StartTimeNs, {2},
                         40 * NS_PER_SEC, -1);
 
@@ -4733,6 +4778,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithPrimaryField_WithDimensi
                         20 * NS_PER_SEC, 1);
     ValidateValueBucket(data.bucket_info(1), bucket2StartTimeNs, dumpReportTimeNs, {5},
                         50 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
 }
 
 /*
@@ -4805,18 +4851,22 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataInStateChange
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {});
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -4826,19 +4876,20 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataInStateChange
     auto itBase = valueProducer->mDimInfos.find(it->first.getDimensionKeyInWhat());
     EXPECT_TRUE(itBase->second.hasCurrentState);
     ASSERT_EQ(1, itBase->second.currentState.getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               itBase->second.currentState.getValues()[0].mValue.get<int32_t>());
     // Value for dimension, state key {{}, kStateUnknown}
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     assertConditionTimer(it->second.conditionTimer, true, 0, bucketStartTimeNs);
 
     // Bucket status after battery saver mode ON event.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     // Base for dimension key {}
 
@@ -4870,7 +4921,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataInStateChange
     // in the pulled data.
     unique_ptr<LogEvent> batterySaverOffEvent =
             CreateBatterySaverOffEvent(/*timestamp=*/bucketStartTimeNs + 30 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOffEvent);
+    globalStateManager->onLogEvent(*batterySaverOffEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     // Base for dimension key {} is cleared.
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
@@ -4896,7 +4948,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataInStateChange
     // Bucket status after battery saver mode ON event.
     batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 40 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -4946,6 +4999,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataInStateChange
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + 50 * NS_PER_SEC,
                         {8}, 30 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
 }
 
 /*
@@ -4997,18 +5051,22 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataThenFlushBuck
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {});
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5018,7 +5076,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataThenFlushBuck
     // in the pulled data.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5030,6 +5089,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMissingDataThenFlushBuck
     ASSERT_EQ(0, report.value_metrics().data_size());
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
 }
 
 TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) {
@@ -5097,18 +5157,22 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) 
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {});
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after metric initialized.
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5117,19 +5181,20 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) 
     auto itBase = valueProducer->mDimInfos.find(it->first.getDimensionKeyInWhat());
     EXPECT_TRUE(itBase->second.hasCurrentState);
     ASSERT_EQ(1, itBase->second.currentState.getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               itBase->second.currentState.getValues()[0].mValue.get<int32_t>());
     // Value for dimension, state key {{}, kStateUnknown}
     EXPECT_EQ(0, it->first.getDimensionKeyInWhat().getValues().size());
     ASSERT_EQ(1, it->first.getStateValuesKey().getValues().size());
-    EXPECT_EQ(-1 /* StateTracker::kStateUnknown */,
+    EXPECT_EQ(-1 /* kStateUnknown */,
               it->first.getStateValuesKey().getValues()[0].mValue.get<int32_t>());
     assertConditionTimer(it->second.conditionTimer, true, 0, bucketStartTimeNs);
 
     // Bucket status after battery saver mode ON event.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5157,7 +5222,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) 
     // Bucket status after battery saver mode OFF event.
     unique_ptr<LogEvent> batterySaverOffEvent =
             CreateBatterySaverOffEvent(/*timestamp=*/bucketStartTimeNs + 20 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOffEvent);
+    globalStateManager->onLogEvent(*batterySaverOffEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5194,7 +5260,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) 
     // Bucket status after battery saver mode ON event.
     batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucket2StartTimeNs + 30 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncTaskQueue);
 
     // Bucket split. all MetricDimensionKeys other than the current state key are trimmed.
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -5248,6 +5315,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithNoPullOnBucketBoundary) 
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucket2StartTimeNs, {3},
                         40 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
 }
 
 /*
@@ -5318,24 +5386,28 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithDataMissingInConditionCh
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithConditionAndState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {},
-                    ConditionState::kTrue);
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric, ConditionState::kTrue);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after battery saver mode ON event.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncQueue);
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5361,7 +5433,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithDataMissingInConditionCh
     assertConditionTimer(it->second.conditionTimer, false, 0, 0);
 
     // Bucket status after condition change to false.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 30 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 30 * NS_PER_SEC, false);
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5389,12 +5461,13 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithDataMissingInConditionCh
 
     unique_ptr<LogEvent> batterySaverOffEvent =
             CreateBatterySaverOffEvent(/*timestamp=*/bucketStartTimeNs + 35 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOffEvent);
+    globalStateManager->onLogEvent(*batterySaverOffEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
 
     // Bucket status after condition change to true.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 40 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 40 * NS_PER_SEC, true);
     // Base for dimension key {}. The pull returned no data, so mDimInfos is trimmed.
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -5417,7 +5490,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithDataMissingInConditionCh
 
     batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 45 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     itBase = valueProducer->mDimInfos.find(it->first.getDimensionKeyInWhat());
     EXPECT_TRUE(itBase->second.hasCurrentState);
@@ -5444,6 +5518,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithDataMissingInConditionCh
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucketStartTimeNs + 50 * NS_PER_SEC,
                         {2 + 6}, 25 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 /*
@@ -5605,57 +5680,66 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensions) {
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, UID_PROCESS_STATE_ATOM_ID, fieldsInWhat, fieldsInState);
+
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithConditionAndState(
-                    pullerManager, metric, {UID_PROCESS_STATE_ATOM_ID}, {}, ConditionState::kTrue);
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric, ConditionState::kTrue);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(UID_PROCESS_STATE_ATOM_ID, valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(UID_PROCESS_STATE_ATOM_ID));
+    globalStateManager->addStateTracker(UID_PROCESS_STATE_ATOM_ID)->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(UID_PROCESS_STATE_ATOM_ID));
 
     // Condition is true.
     auto uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 10 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(4UL, valueProducer->mCurrentSlicedBucket.size());
 
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 20 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(6UL, valueProducer->mCurrentSlicedBucket.size());
 
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 25 * NS_PER_SEC, 2 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(8UL, valueProducer->mCurrentSlicedBucket.size());
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 40 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 40 * NS_PER_SEC, false);
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(8UL, valueProducer->mCurrentSlicedBucket.size());
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 45 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 45 * NS_PER_SEC, true);
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(8UL, valueProducer->mCurrentSlicedBucket.size());
 
     // Pull at end of first bucket.
-    vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(
+    vector<shared_ptr<LogEvent>> allData3;
+    allData3.push_back(
             CreateThreeValueLogEvent(tagId, bucket2StartTimeNs, 1 /*uid*/, 13, 14 /* tag */));
-    allData.push_back(
+    allData3.push_back(
             CreateThreeValueLogEvent(tagId, bucket2StartTimeNs, 1 /*uid*/, 13, 16 /* tag */));
-    allData.push_back(
+    allData3.push_back(
             CreateThreeValueLogEvent(tagId, bucket2StartTimeNs, 2 /*uid*/, 13, 8 /*tag*/));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
-
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData3,
+                   PullResult::PULL_RESULT_SUCCESS);
     // Buckets flushed. MetricDimensionKeys not corresponding to the current state are removed.
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
@@ -5664,7 +5748,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensions) {
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucket2StartTimeNs + 30 * NS_PER_SEC, 2 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(4UL, valueProducer->mCurrentSlicedBucket.size());
 
@@ -5732,6 +5817,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensions) {
     ASSERT_EQ(2, data.bucket_info_size());
     EXPECT_EQ(30 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
     EXPECT_EQ(30 * NS_PER_SEC, data.bucket_info(1).condition_true_nanos());
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
@@ -5768,30 +5854,34 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithConditionAndState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {},
-                    ConditionState::kFalse);
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric, ConditionState::kFalse);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after battery saver mode ON event.
     // Condition is false so we do nothing.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncQueue);
     EXPECT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     EXPECT_EQ(0UL, valueProducer->mDimInfos.size());
 
     // Bucket status after condition change to true.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 20 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 20 * NS_PER_SEC, true);
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     std::unordered_map<HashableDimensionKey,
@@ -5824,7 +5914,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
     // Bucket status after battery saver mode OFF event.
     unique_ptr<LogEvent> batterySaverOffEvent =
             CreateBatterySaverOffEvent(/*timestamp=*/bucketStartTimeNs + 30 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOffEvent);
+    globalStateManager->onLogEvent(*batterySaverOffEvent);
+    waitForAsyncThread(*asyncQueue);
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     itBase = valueProducer->mDimInfos.find(DEFAULT_DIMENSION_KEY);
@@ -5858,10 +5949,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
 
     // Pull at end of first bucket.
     vector<shared_ptr<LogEvent>> allData;
-    allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 11));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
-
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(2UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -5879,7 +5968,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
     assertConditionTimer(it->second.conditionTimer, true, 0, bucket2StartTimeNs);
 
     // Bucket 2 status after condition change to false.
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + 10 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 10 * NS_PER_SEC, false);
     // Base for dimension key {}
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     itBase = valueProducer->mDimInfos.find(DEFAULT_DIMENSION_KEY);
@@ -5923,6 +6012,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithCondition) {
     EXPECT_EQ(4, data.bucket_info(1).values(0).value_long());
     EXPECT_EQ(30 * NS_PER_SEC, data.bucket_info(0).condition_true_nanos());
     EXPECT_EQ(10 * NS_PER_SEC, data.bucket_info(1).condition_true_nanos());
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 TEST(NumericValueMetricProducerTest, TestSlicedStateWithConditionFalseMultipleBuckets) {
@@ -5977,49 +6067,52 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithConditionFalseMultipleBu
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::BATTERY_SAVER_MODE_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithConditionAndState(
-                    pullerManager, metric, {util::BATTERY_SAVER_MODE_STATE_CHANGED}, {},
-                    ConditionState::kFalse);
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric, ConditionState::kFalse);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(util::BATTERY_SAVER_MODE_STATE_CHANGED,
-                                                 valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(
-                         util::BATTERY_SAVER_MODE_STATE_CHANGED));
+    globalStateManager->addStateTracker(util::BATTERY_SAVER_MODE_STATE_CHANGED)
+            ->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(util::BATTERY_SAVER_MODE_STATE_CHANGED));
 
     // Bucket status after battery saver mode ON event.
     // Condition is false so we do nothing.
     unique_ptr<LogEvent> batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucketStartTimeNs + 10 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncQueue);
     EXPECT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     EXPECT_EQ(0UL, valueProducer->mDimInfos.size());
 
-    // Bucket status after condition change to true.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 20 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 20 * NS_PER_SEC, true);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
 
     // Bucket status after battery saver mode OFF event.
     unique_ptr<LogEvent> batterySaverOffEvent =
             CreateBatterySaverOffEvent(/*timestamp=*/bucketStartTimeNs + 30 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOffEvent);
+    globalStateManager->onLogEvent(*batterySaverOffEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
 
-    // Bucket status after condition change to false.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 40 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 40 * NS_PER_SEC, false);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
 
     // Pull at end of first bucket.
     vector<shared_ptr<LogEvent>> allData;
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs, 11));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(2UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -6027,18 +6120,17 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithConditionFalseMultipleBu
     // Battery saver mode ON event. Nothing change since the condition is false.
     batterySaverOnEvent =
             CreateBatterySaverOnEvent(/*timestamp=*/bucket2StartTimeNs + 30 * NS_PER_SEC);
-    StateManager::getInstance().onLogEvent(*batterySaverOnEvent);
+    globalStateManager->onLogEvent(*batterySaverOnEvent);
+    waitForAsyncThread(*asyncQueue);
 
     // Pull at end of second bucket. Since no new data is seen, mDimInfos will be cleared.
     allData.clear();
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_NOT_NEEDED);
     ASSERT_EQ(2UL, valueProducer->mPastBuckets.size());
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(0UL, valueProducer->mDimInfos.size());
 
-    // Bucket2 status after condition change to true.
-    valueProducer->onConditionChanged(true, bucket3StartTimeNs + 10 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucket3StartTimeNs + 10 * NS_PER_SEC, true);
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
     // This currently keys into the old state key, which is unknown since mDimInfos was cleared.
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
@@ -6068,6 +6160,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithConditionFalseMultipleBu
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateValueBucket(data.bucket_info(0), bucketStartTimeNs, bucket2StartTimeNs, {4},
                         10 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 /*
@@ -6188,16 +6281,21 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, UID_PROCESS_STATE_ATOM_ID, fieldsInWhat, fieldsInState);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {UID_PROCESS_STATE_ATOM_ID}, {});
-    EXPECT_EQ(1, valueProducer->mSlicedStateAtoms.size());
+                    pullerManager, stateInfoMap, metric);
+    EXPECT_EQ(1, valueProducer->mStateInfoMap.size());
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(UID_PROCESS_STATE_ATOM_ID, valueProducer);
-    EXPECT_EQ(1, StateManager::getInstance().getStateTrackersCount());
-    EXPECT_EQ(1, StateManager::getInstance().getListenersCount(UID_PROCESS_STATE_ATOM_ID));
+    globalStateManager->addStateTracker(UID_PROCESS_STATE_ATOM_ID)->registerListener(valueProducer);
+    EXPECT_EQ(1, globalStateManager->getStateTrackersCount());
+    EXPECT_EQ(1, globalStateManager->getListenersCount(UID_PROCESS_STATE_ATOM_ID));
 
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(3UL, valueProducer->mCurrentSlicedBucket.size());
@@ -6206,14 +6304,16 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
     auto uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 20 * NS_PER_SEC, 1 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(4UL, valueProducer->mCurrentSlicedBucket.size());
 
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucketStartTimeNs + 25 * NS_PER_SEC, 2 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_BACKGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(5UL, valueProducer->mCurrentSlicedBucket.size());
 
@@ -6223,7 +6323,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
             CreateThreeValueLogEvent(tagId, bucket2StartTimeNs, 1 /*uid*/, 13, 14 /* tag */));
     allData.push_back(
             CreateThreeValueLogEvent(tagId, bucket2StartTimeNs, 1 /*uid*/, 13, 16 /* tag */));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs + 1);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + 1, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Buckets flushed. MetricDimensionKeys not corresponding to the current state are removed.
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
@@ -6234,7 +6334,8 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
     uidProcessEvent =
             CreateUidProcessStateChangedEvent(bucket2StartTimeNs + 30 * NS_PER_SEC, 2 /* uid */,
                                               android::app::PROCESS_STATE_IMPORTANT_FOREGROUND);
-    StateManager::getInstance().onLogEvent(*uidProcessEvent);
+    globalStateManager->onLogEvent(*uidProcessEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(3UL, valueProducer->mDimInfos.size());
     ASSERT_EQ(4UL, valueProducer->mCurrentSlicedBucket.size());
 
@@ -6257,7 +6358,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
     // {{uid 1, tag 14}, kStateUnknown}.
     ValueMetricData data = valueMetrics.data(0);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       -1 /*StateTracker::kStateUnknown*/);
+                       -1 /*kStateUnknown*/);
     EXPECT_EQ(data.dimensions_in_what().field(), tagId);
     ASSERT_EQ(data.dimensions_in_what().value_tuple().dimensions_value_size(), 2);
     EXPECT_EQ(data.dimensions_in_what().value_tuple().dimensions_value(0).field(), 1);
@@ -6301,7 +6402,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
     // {{uid 2, tag 8}, kStateUnknown}.
     data = valueMetrics.data(3);
     ValidateStateValue(data.slice_by_state(), util::UID_PROCESS_STATE_CHANGED,
-                       -1 /*StateTracker::kStateUnknown*/);
+                       -1 /*kStateUnknown*/);
     EXPECT_EQ(data.dimensions_in_what().field(), tagId);
     ASSERT_EQ(data.dimensions_in_what().value_tuple().dimensions_value_size(), 2);
     EXPECT_EQ(data.dimensions_in_what().value_tuple().dimensions_value(0).field(), 1);
@@ -6325,6 +6426,7 @@ TEST(NumericValueMetricProducerTest, TestSlicedStateWithMultipleDimensionsMissin
     ASSERT_EQ(1, data.bucket_info_size());
     ValidateValueBucket(data.bucket_info(0), bucket2StartTimeNs,
                         bucket2StartTimeNs + 50 * NS_PER_SEC, {4}, 20 * NS_PER_SEC, -1);
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 /*
@@ -6403,7 +6505,7 @@ TEST(NumericValueMetricProducerTest, TestUploadThreshold) {
     allData.clear();
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, 1 /*uid*/, 21, 21));
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, 2 /*uid*/, 20, 5));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucket2StartTimeNs + 10000000000;
@@ -6461,15 +6563,15 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullWhileC
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
 
     vector<shared_ptr<LogEvent>> allData;
 
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -6478,7 +6580,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullWhileC
     // second pull on the bucket #2 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the second pull did close the second bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5, 5},
@@ -6514,27 +6616,23 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullWhileC
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + conditionDurationNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + conditionDurationNs, false);
 
     vector<shared_ptr<LogEvent>> allData;
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + delayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + delayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + delayNs, allData,
+                   PullResult::PULL_NOT_NEEDED);
 
     // first delayed pull on the bucket #1 edge
     // the delayed pull did close the first bucket with condition duration == conditionDurationNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {conditionDurationNs}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
-
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + 2 * delayNs);
-
-    valueProducer->onConditionChanged(false,
-                                      bucket2StartTimeNs + 2 * delayNs + conditionDurationNs);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 2 * delayNs, true);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + 2 * delayNs + conditionDurationNs,
+                          false);
 
     allData.clear();
-    allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_NOT_NEEDED);
 
     // second pull on the bucket #2 edge is on time
     assertPastBucketValuesSingleKey(
@@ -6570,10 +6668,10 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLatePullOnCondition
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
 
     // will force delayed pull & bucket close
-    valueProducer->onConditionChanged(false, bucket2StartTimeNs + pullDelayNs);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, false);
 
     // first delayed pull on the bucket #1 edge
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
@@ -6582,15 +6680,17 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLatePullOnCondition
 
     // here arbitraryIntervalNs just an arbitrary interval after the delayed pull &
     // before the sequence of condition change events
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + pullDelayNs + arbitraryIntervalNs);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + pullDelayNs + arbitraryIntervalNs,
+                          true);
 
-    valueProducer->onConditionChanged(
-            false, bucket2StartTimeNs + pullDelayNs + arbitraryIntervalNs + conditionDurationNs);
+    conditionChangedAsync(
+            valueProducer,
+            bucket2StartTimeNs + pullDelayNs + arbitraryIntervalNs + conditionDurationNs, false);
 
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 30));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // second pull on the bucket #2 edge is on time
     // the pull did close the second bucket with condition where
@@ -6629,24 +6729,24 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLatePullOnCondition
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
 
     ASSERT_EQ(0UL, valueProducer->mPastBuckets.size());
 
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + conditionDurationNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + conditionDurationNs, false);
 
     // will force delayed pull & bucket close
-    valueProducer->onConditionChanged(true, bucket2StartTimeNs + pullDelayNs);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, true);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {conditionDurationNs}, {0},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
 
-    valueProducer->onConditionChanged(false,
-                                      bucket2StartTimeNs + pullDelayNs + conditionDurationNs);
+    conditionChangedAsync(valueProducer, bucket2StartTimeNs + pullDelayNs + conditionDurationNs,
+                          false);
 
     // will force delayed pull & bucket close
-    valueProducer->onConditionChanged(true, bucket3StartTimeNs + pullDelayNs);
+    conditionChangedAsync(valueProducer, bucket3StartTimeNs + pullDelayNs, true);
 
     // the delayed pull did close the second bucket with condition duration == conditionDurationNs
     assertPastBucketValuesSingleKey(
@@ -6687,27 +6787,27 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullWithCo
             NumericValueMetricProducerTestHelper::createValueProducerWithCondition(
                     pullerManager, metric, ConditionState::kFalse);
 
-    valueProducer->onConditionChanged(true, bucketStartTimeNs);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs, true);
 
     // will force delayed pull & bucket #1 close
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket1LatePullNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket1LatePullNs);
+    pullAlarmAsync(valueProducer, bucket1LatePullNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // first delayed pull on the bucket #1 edge
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
                                     {bucketStartTimeNs}, {bucket2StartTimeNs});
 
-    valueProducer->onConditionChanged(false, bucket1LatePullNs + conditionSwitchIntervalNs);
+    conditionChangedAsync(valueProducer, bucket1LatePullNs + conditionSwitchIntervalNs, false);
 
-    valueProducer->onConditionChanged(true, bucket1LatePullNs + 2 * conditionSwitchIntervalNs);
+    conditionChangedAsync(valueProducer, bucket1LatePullNs + 2 * conditionSwitchIntervalNs, true);
 
     // will force delayed pull & bucket #2 close
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2LatePullNs, 25));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2LatePullNs);
+    pullAlarmAsync(valueProducer, bucket2LatePullNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // second delayed pull on the bucket #2 edge
     // the pull did close the second bucket with condition true
@@ -6717,14 +6817,14 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullWithCo
                                     {bucketStartTimeNs, bucket2StartTimeNs},
                                     {bucket2StartTimeNs, bucket3StartTimeNs});
 
-    valueProducer->onConditionChanged(false, bucket2LatePullNs + conditionSwitchIntervalNs);
+    conditionChangedAsync(valueProducer, bucket2LatePullNs + conditionSwitchIntervalNs, false);
 
-    valueProducer->onConditionChanged(true, bucket2LatePullNs + 3 * conditionSwitchIntervalNs);
+    conditionChangedAsync(valueProducer, bucket2LatePullNs + 3 * conditionSwitchIntervalNs, true);
 
     // will force pull on time & bucket #3 close
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs, 40));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the pull did close the third bucket with condition true
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5, 10, 15},
@@ -6761,8 +6861,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -6771,7 +6871,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // second pull on the bucket #2 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the second pull did close the second bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5, 5},
@@ -6782,7 +6882,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // third pull on the bucket #3 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the third pull did close the third bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5, 5, 5},
@@ -6814,8 +6914,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // first delayed pull on the bucket #1 edge with delay
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket which is skipped
     // skipped due to bucket does not contains any value
@@ -6825,7 +6925,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // second pull on the bucket #2 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the second pull did close the second bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs},
@@ -6834,7 +6934,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestAlarmLatePullNoCond
     // third pull on the bucket #3 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket4StartTimeNs, 20));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket4StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket4StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the third pull did close the third bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(
@@ -6875,8 +6975,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdNotDefined
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     // and the condition correction == pull delay
@@ -6928,8 +7028,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdDefinedZer
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -6982,8 +7082,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdUploadPass
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -6992,7 +7092,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdUploadPass
     // second pull on the bucket #2 boundary on time
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket3StartTimeNs, 15));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket3StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket3StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // the second pull did close the second bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5, 5},
@@ -7049,8 +7149,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdUploadPass
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -7103,8 +7203,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestThresholdUploadSkip
     // first delayed pull on the bucket #1 edge
     allData.clear();
     allData.push_back(CreateRepeatedValueLogEvent(tagId, bucket2StartTimeNs + pullDelayNs, 10));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS,
-                                bucket2StartTimeNs + pullDelayNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs + pullDelayNs, allData,
+                   PullResult::PULL_RESULT_SUCCESS);
 
     // the delayed pull did close the first bucket with condition duration == bucketSizeNs
     assertPastBucketValuesSingleKey(valueProducer->mPastBuckets, {5}, {bucketSizeNs}, {pullDelayNs},
@@ -7144,18 +7244,24 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLateStateChangeSlic
                 return true;
             }));
 
-    StateManager::getInstance().clear();
+    sp<AsyncTaskQueue> asyncQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread = false;
+    std::thread queueThread = startAsyncQueueThread(*asyncQueue, stopThread);
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncQueue);
+    StateInfoMap stateInfoMap = NumericValueMetricProducerTestHelper::createStateInfoMap(
+            globalStateManager, util::SCREEN_STATE_CHANGED);
     sp<NumericValueMetricProducer> valueProducer =
             NumericValueMetricProducerTestHelper::createValueProducerWithState(
-                    pullerManager, metric, {util::SCREEN_STATE_CHANGED}, {});
+                    pullerManager, stateInfoMap, metric);
 
     // Set up StateManager and check that StateTrackers are initialized.
-    StateManager::getInstance().registerListener(SCREEN_STATE_ATOM_ID, valueProducer);
+    globalStateManager->addStateTracker(SCREEN_STATE_ATOM_ID)->registerListener(valueProducer);
 
     // Bucket status after screen state change kStateUnknown->OFF
     auto screenEvent = CreateScreenStateChangedEvent(
             bucketStartTimeNs + 5 * NS_PER_SEC, android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(2UL, valueProducer->mCurrentSlicedBucket.size());
 
     // Value for dimension, state key {{}, OFF}
@@ -7168,7 +7274,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLateStateChangeSlic
     // with 10 seconds delay
     screenEvent = CreateScreenStateChangedEvent(bucket2StartTimeNs + 10 * NS_PER_SEC,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     // Bucket flush will trim all MetricDimensionKeys besides the current state key.
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
@@ -7183,7 +7290,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLateStateChangeSlic
     // Bucket status after screen state change ON->OFF, forces bucket flush and new bucket start
     screenEvent = CreateScreenStateChangedEvent(bucket3StartTimeNs,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_OFF);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
 
@@ -7197,7 +7305,8 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLateStateChangeSlic
     // Bucket status after screen state change OFF->ON, forces bucket flush and new bucket start
     screenEvent = CreateScreenStateChangedEvent(bucket4StartTimeNs,
                                                 android::view::DisplayStateEnum::DISPLAY_STATE_ON);
-    StateManager::getInstance().onLogEvent(*screenEvent);
+    globalStateManager->onLogEvent(*screenEvent);
+    waitForAsyncThread(*asyncQueue);
     ASSERT_EQ(1UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(1UL, valueProducer->mDimInfos.size());
 
@@ -7228,6 +7337,7 @@ TEST(NumericValueMetricProducerTest_ConditionCorrection, TestLateStateChangeSlic
                         55 * NS_PER_SEC, 10 * NS_PER_SEC);
     ValidateValueBucket(data.bucket_info(1), bucket3StartTimeNs, bucket4StartTimeNs, {1},
                         60 * NS_PER_SEC, 0);
+    waitAndStopAsyncQueueThread(*asyncQueue, stopThread, queueThread);
 }
 
 TEST(NumericValueMetricProducerTest, TestSubsetDimensions) {
@@ -7279,7 +7389,7 @@ TEST(NumericValueMetricProducerTest, TestSubsetDimensions) {
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, 1 /*uid*/, 11, 7));
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, 2 /*uid*/, 8, 5));
     allData.push_back(CreateThreeValueLogEvent(tagId, bucket2StartTimeNs + 1, 2 /*uid*/, 9, 7));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
     ASSERT_EQ(0UL, valueProducer->mCurrentSlicedBucket.size());
     ASSERT_EQ(2UL, valueProducer->mDimInfos.size());
 
@@ -7356,7 +7466,7 @@ TEST_GUARDED(NumericValueMetricProducerTest, TestRepeatedValueFieldAndDimensions
     allData.clear();
     allData.push_back(makeRepeatedUidLogEvent(tagId, bucket2StartTimeNs + 1, {1, 10}, 5, {5, 7}));
     allData.push_back(makeRepeatedUidLogEvent(tagId, bucket2StartTimeNs + 1, {2, 10}, 5, {7, 5}));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucket2StartTimeNs + 10000000000;
@@ -7621,20 +7731,20 @@ TEST(NumericValueMetricProducerTest, TestMultipleAggTypesPulled) {
     EXPECT_TRUE(valueProducer->mIncludeSampleSize);
 
     // Screen On. Pull 1.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 30 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 30 * NS_PER_SEC, true);
 
     // Screen Off.
-    valueProducer->onConditionChanged(false, bucketStartTimeNs + 40 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 40 * NS_PER_SEC, false);
 
     // Screen On. Pull 2.
-    valueProducer->onConditionChanged(true, bucketStartTimeNs + 50 * NS_PER_SEC);
+    conditionChangedAsync(valueProducer, bucketStartTimeNs + 50 * NS_PER_SEC, true);
 
     // Bucket 2 start. Pull 4.
     vector<shared_ptr<LogEvent>> allData;
     allData.clear();
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs, 15, 30));
     allData.push_back(CreateTwoValueLogEvent(tagId, bucket2StartTimeNs, 20, 40));
-    valueProducer->onDataPulled(allData, PullResult::PULL_RESULT_SUCCESS, bucket2StartTimeNs);
+    pullAlarmAsync(valueProducer, bucket2StartTimeNs, allData, PullResult::PULL_RESULT_SUCCESS);
 
     // Check dump report.
     int64_t dumpReportTimeNs = bucket2StartTimeNs + 55 * NS_PER_SEC;
@@ -7932,6 +8042,54 @@ TEST(NumericValueMetricProducerTest, TestCorruptedDataReason_StateLoss) {
                                              true /* include recent buckets */, FAST);
         EXPECT_THAT(report.data_corrupted_reason(), ElementsAre(DATA_CORRUPTED_SOCKET_LOSS));
     }
+}
+
+TEST(NumericValueMetricProducerTest, TestPullAlignment) {
+    ValueMetric metric;
+    metric.set_id(metricId);
+    metric.set_bucket(ONE_HOUR);
+    metric.mutable_value_field()->set_field(tagId);
+    metric.mutable_value_field()->add_child()->set_field(2);
+    metric.set_pull_interval(FIVE_MINUTES);
+    metric.set_use_diff(false);
+
+    sp<MockStatsPullerManager> pullerManager = new StrictMock<MockStatsPullerManager>();
+
+    int64_t timeBaseNs = 10 * 60 * 1000000000LL;     // 10m
+    int64_t startTimeNs = 12 * 60 * 1000000000LL;    // 12m (off-grid)
+    int64_t pullIntervalNs = 5 * 60 * 1000000000LL;  // 5m
+
+    // Expected next pull time: timeBaseNs + ((startTimeNs - timeBaseNs) / pullIntervalNs + 1) *
+    // pullIntervalNs 10m + ((12m - 10m) / 5m + 1) * 5m = 10m + (0 + 1) * 5m = 15m
+    int64_t expectedFirstPullNs = 15 * 60 * 1000000000LL;
+
+    EXPECT_CALL(*pullerManager,
+                RegisterReceiver(tagId, kConfigKey, _, expectedFirstPullNs, pullIntervalNs))
+            .WillOnce(Return());
+    EXPECT_CALL(*pullerManager, UnRegisterReceiver(tagId, kConfigKey, _)).WillRepeatedly(Return());
+
+    sp<MockConditionWizard> wizard = new NaggyMock<MockConditionWizard>();
+    sp<EventMatcherWizard> eventMatcherWizard =
+            createEventMatcherWizard(tagId, logEventMatcherIndex);
+    const int64_t bucketSizeNs = TimeUnitToBucketSizeInMillis(ONE_HOUR) * 1000000LL;
+    vector<Matcher> fieldMatchers;
+    translateFieldMatcher(metric.value_field(), &fieldMatchers);
+    const auto [dimensionSoftLimit, dimensionHardLimit] =
+            StatsdStats::getAtomDimensionKeySizeLimits(tagId,
+                                                       StatsdStats::kDimensionKeySizeHardLimitMin);
+    vector<ValueMetric::AggregationType> aggregationTypes = {ValueMetric::SUM};
+    vector<optional<const BinStarts>> binStartsList = {nullopt};
+    sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
+    StateInfoMap stateInfoMap;
+
+    sp<NumericValueMetricProducer> valueProducer = new NumericValueMetricProducer(
+            kConfigKey, metric, protoHash, {tagId, pullerManager, pullIntervalNs},
+            {timeBaseNs, startTimeNs, bucketSizeNs, metric.min_bucket_size_nanos(), nullopt,
+             metric.split_bucket_for_app_upgrade()},
+            {false, false, logEventMatcherIndex, eventMatcherWizard, metric.dimensions_in_what(),
+             fieldMatchers, aggregationTypes, binStartsList},
+            {-1, metric.links(), {}, wizard}, {stateInfoMap}, {{}, {}},
+            {dimensionSoftLimit, dimensionHardLimit}, provider);
 }
 
 }  // namespace statsd

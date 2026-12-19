@@ -20,6 +20,7 @@
 #include <private/android_filesystem_config.h>
 #include <stdio.h>
 
+#include <functional>
 #include <numeric>
 #include <set>
 #include <unordered_map>
@@ -27,9 +28,11 @@
 
 #include "src/condition/ConditionTracker.h"
 #include "src/matchers/AtomMatchingTracker.h"
+#include "src/matchers/SimpleAtomMatchingTracker.h"
 #include "src/metrics/CountMetricProducer.h"
 #include "src/metrics/DurationMetricProducer.h"
 #include "src/metrics/GaugeMetricProducer.h"
+#include "src/metrics/JourneyMetricProducer.h"
 #include "src/metrics/KllMetricProducer.h"
 #include "src/metrics/MetricProducer.h"
 #include "src/metrics/NumericValueMetricProducer.h"
@@ -60,6 +63,21 @@ namespace os {
 namespace statsd {
 
 namespace {
+
+void addSimpleAtomMatcher(StatsdConfig* config, const string& name, int atomId) {
+    AtomMatcher* matcher = config->add_atom_matcher();
+    matcher->set_id(StringToId(name));
+    matcher->mutable_simple_atom_matcher()->set_atom_id(atomId);
+}
+
+FieldMatcher createSimpleFieldMatcher(int field, const std::vector<int>& children = {}) {
+    FieldMatcher matcher;
+    matcher.set_field(field);
+    for (int child : children) {
+        matcher.add_child()->set_field(child);
+    }
+    return matcher;
+}
 
 StatsdConfig buildCircleMatchers() {
     StatsdConfig config;
@@ -375,12 +393,14 @@ void initConfigAndDependencies(
         EXPECT_FALSE(isValid);
     }
 
-    unordered_map<int64_t, int> stateAtomIdMap;
-    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
     map<int64_t, uint64_t> stateProtoHashes;
     oldInvalidEntityCount = newInvalidEntityCount;
-    isValid = initStates(config, stateAtomIdMap, allStateGroupMaps, stateProtoHashes,
-                         invalidEntities);
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+    isValid = initStates(kConfigKey, config, /*uidMap=*/nullptr, globalStateManager,
+                         scopedStateManager, allSlicedStateInfo, stateProtoHashes, invalidEntities);
     newInvalidEntityCount = invalidEntities.size();
     if (newInvalidEntityCount == oldInvalidEntityCount) {
         EXPECT_TRUE(isValid);
@@ -392,12 +412,13 @@ void initConfigAndDependencies(
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     oldInvalidEntityCount = newInvalidEntityCount;
     isValid = initMetrics(
-            key, config, /*timeBaseNs=*/123, /*currentTimeNs=*/12345, new StatsPullerManager(),
+            key, config, /*timeBaseNs=*/123, globalStateManager, scopedStateManager,
+            /*currentTimeNs=*/12345, new StatsPullerManager(asyncTaskQueue),
             newAtomMatchingTrackerMap, newConditionTrackerMap, newAtomMatchingTrackers,
-            stateAtomIdMap, allStateGroupMaps, allConditionsMap, newConditionTrackers,
-            conditionCache, newMetricProducers, conditionToMetricMap, trackerToMetricMap,
-            newMetricProducerMap, noReportMetricIds, activationAtomTrackerToMetricMap,
-            deactivationAtomTrackerToMetricMap, metricsWithActivation, provider, invalidEntities);
+            allSlicedStateInfo, allConditionsMap, newConditionTrackers, conditionCache,
+            newMetricProducers, conditionToMetricMap, trackerToMetricMap, newMetricProducerMap,
+            noReportMetricIds, activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+            metricsWithActivation, provider, invalidEntities);
     newInvalidEntityCount = invalidEntities.size();
     if (newInvalidEntityCount == oldInvalidEntityCount) {
         EXPECT_TRUE(isValid);
@@ -453,6 +474,241 @@ INSTANTIATE_TEST_SUITE_P(DimLimit, MetricsManagerUtilDimLimitTest, ValuesIn(dimL
                          PrintToStringParamName());
 
 }  // anonymous namespace
+
+TEST_F(MetricsManagerUtilTest, TestInitStatesHashing) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+
+    *config.add_state() = CreateScreenState();
+    const int64_t stateId1 = config.state(0).id();
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    map<int64_t, uint64_t> stateProtoHashes1;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+
+    // 1. Initial config, no scoped state atoms.
+    EXPECT_TRUE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                           sp<StateManager>::make(asyncTaskQueue),
+                           sp<StateManager>::make(asyncTaskQueue), allSlicedStateInfo,
+                           stateProtoHashes1, invalidEntities));
+    EXPECT_EQ(stateProtoHashes1.size(), 1);
+    EXPECT_NE(stateProtoHashes1[stateId1], 0);
+
+    // 2. Add scoped state atom metadata.
+    allSlicedStateInfo.clear();
+    map<int64_t, uint64_t> stateProtoHashes2;
+    invalidEntities.clear();
+    config.add_scoped_state_atom()->set_atom_id(SCREEN_STATE_ATOM_ID);
+    EXPECT_TRUE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                           sp<StateManager>::make(asyncTaskQueue),
+                           sp<StateManager>::make(asyncTaskQueue), allSlicedStateInfo,
+                           stateProtoHashes2, invalidEntities));
+    EXPECT_EQ(stateProtoHashes2.size(), 1);
+    EXPECT_NE(stateProtoHashes1[stateId1], stateProtoHashes2[stateId1]);
+
+    // 3. Change scoped state atom metadata (atom_id is same but it's a new entry in config, though
+    // here the only field is atom_id so it won't change serialization if we just add another one).
+    // Let's add another state with a different atom_id that is also scoped.
+    *config.add_state() = CreateUidProcessState();
+    const int64_t stateId2 = config.state(1).id();
+
+    allSlicedStateInfo.clear();
+    map<int64_t, uint64_t> stateProtoHashes3;
+    invalidEntities.clear();
+    EXPECT_TRUE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                           sp<StateManager>::make(asyncTaskQueue),
+                           sp<StateManager>::make(asyncTaskQueue), allSlicedStateInfo,
+                           stateProtoHashes3, invalidEntities));
+    EXPECT_EQ(stateProtoHashes3.size(), 2);
+    // state 1 hash should still be same as stateProtoHashes2[stateId1]
+    EXPECT_EQ(stateProtoHashes3[stateId1], stateProtoHashes2[stateId1]);
+
+    // Now make atom 2 scoped.
+    config.add_scoped_state_atom()->set_atom_id(UID_PROCESS_STATE_ATOM_ID);
+    allSlicedStateInfo.clear();
+    map<int64_t, uint64_t> stateProtoHashes4;
+    invalidEntities.clear();
+    EXPECT_TRUE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                           sp<StateManager>::make(asyncTaskQueue),
+                           sp<StateManager>::make(asyncTaskQueue), allSlicedStateInfo,
+                           stateProtoHashes4, invalidEntities));
+    EXPECT_EQ(stateProtoHashes4.size(), 2);
+    EXPECT_NE(stateProtoHashes4[stateId2], stateProtoHashes3[stateId2]);
+}
+
+struct StateMetadataErrorTestCase {
+    string name;
+    std::function<void(StatsdConfig&)> setupConfig;
+    InvalidEntityKey expectedEntityKey;
+    InvalidConfigReason expectedReason;
+};
+
+class StateMetadataErrorTest : public MetricsManagerUtilTest,
+                               public WithParamInterface<StateMetadataErrorTestCase> {};
+
+INSTANTIATE_TEST_SUITE_P(
+        StateMetadataError, StateMetadataErrorTest,
+        Values(
+                StateMetadataErrorTestCase{
+                        .name = "MissingAtomId",
+                        .setupConfig = [](StatsdConfig& config) { config.add_scoped_state_atom(); },
+                        .expectedEntityKey = {kConfigKey.GetId(),
+                                              INVALID_ENTITY_TYPE_STATE_METADATA},
+                        .expectedReason = InvalidConfigReason(
+                                INVALID_CONFIG_REASON_STATE_METADATA_MISSING_ATOM_ID)},
+                StateMetadataErrorTestCase{
+                        .name = "MissingStateField",
+                        .setupConfig =
+                                [](StatsdConfig& config) {
+                                    auto scopedAtom = config.add_scoped_state_atom();
+                                    scopedAtom->set_atom_id(SCREEN_STATE_ATOM_ID);
+                                    scopedAtom->set_default_state(1);
+                                },
+                        .expectedEntityKey = {SCREEN_STATE_ATOM_ID,
+                                              INVALID_ENTITY_TYPE_STATE_METADATA},
+                        .expectedReason = createInvalidConfigReasonWithState(
+                                INVALID_CONFIG_REASON_STATE_METADATA_MISSING_STATE_FIELD, 0,
+                                SCREEN_STATE_ATOM_ID)},
+                StateMetadataErrorTestCase{
+                        .name = "EmptyStateField",
+                        .setupConfig =
+                                [](StatsdConfig& config) {
+                                    auto scopedAtom = config.add_scoped_state_atom();
+                                    scopedAtom->set_atom_id(SCREEN_STATE_ATOM_ID);
+                                    scopedAtom->mutable_state_field();  // exists but empty
+                                },
+                        .expectedEntityKey = {SCREEN_STATE_ATOM_ID,
+                                              INVALID_ENTITY_TYPE_STATE_METADATA},
+                        .expectedReason = createInvalidConfigReasonWithState(
+                                INVALID_CONFIG_REASON_STATE_METADATA_INVALID_STATE, 0,
+                                SCREEN_STATE_ATOM_ID)},
+                StateMetadataErrorTestCase{
+                        .name = "MultipleStateFieldMatchers",
+                        .setupConfig =
+                                [](StatsdConfig& config) {
+                                    auto scopedAtom = config.add_scoped_state_atom();
+                                    scopedAtom->set_atom_id(SCREEN_STATE_ATOM_ID);
+                                    auto stateField = scopedAtom->mutable_state_field();
+                                    stateField->set_field(SCREEN_STATE_ATOM_ID);
+                                    stateField->add_child()->set_field(1);
+                                    stateField->add_child()->set_field(2);
+                                },
+                        .expectedEntityKey = {SCREEN_STATE_ATOM_ID,
+                                              INVALID_ENTITY_TYPE_STATE_METADATA},
+                        .expectedReason = createInvalidConfigReasonWithState(
+                                INVALID_CONFIG_REASON_STATE_METADATA_INVALID_STATE, 0,
+                                SCREEN_STATE_ATOM_ID)}),
+        [](const TestParamInfo<StateMetadataErrorTest::ParamType>& info) {
+            return info.param.name;
+        });
+
+TEST_P(StateMetadataErrorTest, TestInvalidConfig) {
+    const StateMetadataErrorTestCase& testCase = GetParam();
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    testCase.setupConfig(config);
+
+    unordered_map<int64_t, int> stateAtomIdMap;
+    unordered_map<int64_t, unordered_map<int, int64_t>> allStateGroupMaps;
+    map<int64_t, uint64_t> stateProtoHashes;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+
+    unordered_map<int64_t, uint64_t> stateMatcherHashes;
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    EXPECT_FALSE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                            sp<StateManager>::make(asyncTaskQueue),
+                            sp<StateManager>::make(asyncTaskQueue), allSlicedStateInfo,
+                            stateProtoHashes, invalidEntities));
+    EXPECT_EQ((invalidEntities[testCase.expectedEntityKey]), testCase.expectedReason);
+}
+
+TEST_F(MetricsManagerUtilTest, TestInvalidScopedStateAtomSkipped) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+
+    // Add an invalid scoped state atom metadata (missing state_field but has default_state)
+    const int32_t atomId = 999;
+    auto scopedAtom = config.add_scoped_state_atom();
+    scopedAtom->set_atom_id(atomId);
+    scopedAtom->set_default_state(1);
+
+    // Add a state that uses this atom_id
+    State state;
+    state.set_id(1);
+    state.set_atom_id(atomId);
+    *config.add_state() = state;
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    map<int64_t, uint64_t> stateProtoHashes;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+
+    EXPECT_FALSE(initStates(kConfigKey, config, /*uidMap=*/nullptr, globalStateManager,
+                            scopedStateManager, allSlicedStateInfo, stateProtoHashes,
+                            invalidEntities));
+
+    // Verify it was NOT added to either state manager
+    EXPECT_EQ(scopedStateManager->getStateTrackersCount(), 0);
+    EXPECT_EQ(scopedStateManager->getStateTrackersCount(), 0);
+
+    // Verify the expected error is present
+    EXPECT_EQ(invalidEntities.size(), 1);
+    EXPECT_EQ(invalidEntities[(InvalidEntityKey{atomId, INVALID_ENTITY_TYPE_STATE_METADATA})],
+              createInvalidConfigReasonWithState(
+                      INVALID_CONFIG_REASON_STATE_METADATA_MISSING_STATE_FIELD, 0, atomId));
+}
+
+TEST_F(MetricsManagerUtilTest, TestDuplicatePrimaryFieldsInConfig) {
+    const int32_t atomId = 999;
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    config.add_allowed_log_source("app1");
+
+    auto scopedStateMeta = config.add_scoped_state_atom();
+    scopedStateMeta->set_atom_id(atomId);
+    *scopedStateMeta->mutable_state_field() = CreateDimensions(atomId, {2});
+    // Add duplicate primary_fields.
+    *scopedStateMeta->mutable_primary_field() = CreateDimensions(atomId, {1, 1});
+
+    auto state = config.add_state();
+    state->set_id(123);
+    state->set_atom_id(atomId);
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    map<int64_t, uint64_t> stateProtoHashes;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+
+    sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+    EXPECT_TRUE(initStates(kConfigKey, config, /*uidMap=*/nullptr,
+                           sp<StateManager>::make(asyncTaskQueue), scopedStateManager,
+                           allSlicedStateInfo, stateProtoHashes, invalidEntities));
+
+    auto tracker = scopedStateManager->getStateTrackerOrNull(atomId);
+    ASSERT_NE(tracker, nullptr);
+
+    // 1. Log an event.
+    // field 1 = 1001 (UID), field 2 = 1 (State)
+    LogEvent event(/*uid=*/0, /*pid=*/0);
+    CreateTwoValueLogEvent(&event, atomId, 1000, 1001, 1);
+    tracker->onLogEvent(event);
+
+    // 2. Query with a "clean" key (only one field 1).
+    // This is what a MetricProducer would do via its MetricStateLinks if they are not redundant.
+    HashableDimensionKey queryKey;
+    int pos[] = {1, 0, 0};
+    queryKey.addValue(FieldValue(Field(atomId, pos, 0), Value(1001)));
+
+    // This lookup should SUCCEED if primaryFields was deduped during initStates.
+    // It will FAIL (return kStateUnknown) if primaryFields has [Field1, Field1].
+    EXPECT_EQ(1, tracker->getStateValue(queryKey).mValue.get<int32_t>());
+}
 
 TEST_F(MetricsManagerUtilTest, TestInitialConditions) {
     EXPECT_TRUE(initConfig(buildConfigWithDifferentPredicates()).empty());
@@ -1185,7 +1441,7 @@ TEST_F(MetricsManagerUtilTest, TestMetricDeactivationMatcherNotFound) {
                       StringToId("Count"), StringToId("SOME_MATCHER")));
 }
 
-TEST_F(MetricsManagerUtilTest, TestMetricSlicedStateAtomAllowedFromAnyUid) {
+TEST_F(MetricsManagerUtilTest, TestStateGlobalAtomAllowedFromAnyUid) {
     StatsdConfig config;
     CountMetric* metric = config.add_count_metric();
     *metric = createCountMetric(/*name=*/"Count", /*what=*/StringToId("ScreenTurnedOn"),
@@ -1198,10 +1454,14 @@ TEST_F(MetricsManagerUtilTest, TestMetricSlicedStateAtomAllowedFromAnyUid) {
 
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
 
-    EXPECT_EQ(
-            invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
-            InvalidConfigReason(INVALID_CONFIG_REASON_METRIC_SLICED_STATE_ATOM_ALLOWED_FROM_ANY_UID,
-                                StringToId("Count")));
+    EXPECT_EQ(invalidEntities[(
+                      InvalidEntityKey{util::SCREEN_STATE_CHANGED, INVALID_ENTITY_TYPE_STATE})],
+              createInvalidConfigReasonWithState(
+                      INVALID_CONFIG_REASON_STATE_GLOBAL_ATOM_ALLOWED_FROM_ANY_UID,
+                      StringToId("ScreenState"), util::SCREEN_STATE_CHANGED));
+    EXPECT_EQ(invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
+              createInvalidConfigReasonWithState(INVALID_CONFIG_REASON_METRIC_STATE_NOT_FOUND,
+                                                 metric->id(), StringToId("ScreenState")));
 }
 
 TEST_F(MetricsManagerUtilTest, TestDurationMetricWhatNotSimple) {
@@ -1796,7 +2056,7 @@ TEST_F(MetricsManagerUtilTest, TestIsNewAlertValidNoThreshold) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     vector<sp<MetricProducer>> metricProducers(
             {new CountMetricProducer(kConfigKey, metric, 0, {ConditionState::kUnknown}, wizard,
-                                     0x0123456789, 0, 0, provider)});
+                                     0x0123456789, 0, 0, provider, /*stateTrackerMap=*/{})});
     sp<AlarmMonitor> anomalyAlarmMonitor;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     optional<InvalidConfigReason> invalidConfigReason =
@@ -1820,7 +2080,7 @@ TEST_F(MetricsManagerUtilTest, TestIsNewAlertValidMissingBuckets) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     vector<sp<MetricProducer>> metricProducers(
             {new CountMetricProducer(kConfigKey, metric, 0, {ConditionState::kUnknown}, wizard,
-                                     0x0123456789, 0, 0, provider)});
+                                     0x0123456789, 0, 0, provider, /*stateTrackerMap=*/{})});
     sp<AlarmMonitor> anomalyAlarmMonitor;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     optional<InvalidConfigReason> invalidConfigReason =
@@ -1845,7 +2105,7 @@ TEST_F(MetricsManagerUtilTest, TestIsNewAlertValidInvalidMetric) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     vector<sp<MetricProducer>> metricProducers(
             {new CountMetricProducer(kConfigKey, metric, 0, {ConditionState::kUnknown}, wizard,
-                                     0x0123456789, 0, 0, provider)});
+                                     0x0123456789, 0, 0, provider, /*stateTrackerMap=*/{})});
     sp<AlarmMonitor> anomalyAlarmMonitor;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     invalidEntities[InvalidEntityKey{metricId, INVALID_ENTITY_TYPE_METRIC}] =
@@ -1873,7 +2133,7 @@ TEST_F(MetricsManagerUtilTest, TestIsNewAlertValidAnomalyTrackerValid) {
     sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
     vector<sp<MetricProducer>> metricProducers(
             {new CountMetricProducer(kConfigKey, metric, 0, {ConditionState::kUnknown}, wizard,
-                                     0x0123456789, 0, 0, provider)});
+                                     0x0123456789, 0, 0, provider, /*stateTrackerMap=*/{})});
     sp<AlarmMonitor> anomalyAlarmMonitor;
     unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
     optional<InvalidConfigReason> invalidConfigReason =
@@ -1881,6 +2141,171 @@ TEST_F(MetricsManagerUtilTest, TestIsNewAlertValidAnomalyTrackerValid) {
     createAnomalyTracker(alert, anomalyAlarmMonitor, UPDATE_NEW, /*updateTime=*/123, {{1, 0}},
                          metricProducers);
     EXPECT_EQ(invalidConfigReason, nullopt);
+}
+
+TEST_F(MetricsManagerUtilTest, TestMetricStateLinkForRemovedField) {
+    StatsdConfig config;
+    config.set_id(12345);
+
+    config.add_scoped_state_atom()->set_atom_id(util::OVERLAY_STATE_CHANGED);
+    *config.add_state() = CreateOverlayState();
+    const int64_t stateId = config.state(0).id();
+    State* state = config.mutable_state(0);
+    auto stateMatcher = state->mutable_atom_matcher();
+    stateMatcher->set_atom_id(util::OVERLAY_STATE_CHANGED);
+    auto fvm1 = stateMatcher->add_field_value_matcher();
+    fvm1->set_field(1);  // uid
+    fvm1->set_eq_int(1000);
+
+    const int64_t appCrashMatcherId = StringToId("AppCrash");
+    *config.add_count_metric() =
+            createCountMetric("Metric", appCrashMatcherId, std::nullopt, {stateId});
+    CountMetric* metric = config.mutable_count_metric(0);
+    metric->set_id(1);
+    metric->set_bucket(ONE_MINUTE);
+    *metric->mutable_dimensions_in_what() = CreateDimensions(util::APP_CRASH_OCCURRED, {1});
+
+    auto link = metric->add_state_link();
+    link->set_state_atom_id(util::OVERLAY_STATE_CHANGED);
+    *link->mutable_fields_in_what() = CreateDimensions(util::APP_CRASH_OCCURRED, {1});
+    *link->mutable_fields_in_state() = CreateDimensions(util::OVERLAY_STATE_CHANGED, {1});
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    allSlicedStateInfo[stateId] = {util::OVERLAY_STATE_CHANGED,
+                                   std::make_optional<StateMatcherInfo>({0, *stateMatcher}),
+                                   {}};
+
+    vector<sp<AtomMatchingTracker>> allAtomMatchingTrackers;
+    allAtomMatchingTrackers.push_back(new SimpleAtomMatchingTracker(
+            appCrashMatcherId, 0,
+            CreateSimpleAtomMatcher("AppCrash", util::APP_CRASH_OCCURRED).simple_atom_matcher(),
+            nullptr));
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    optional<InvalidConfigReason> invalidConfigReason = isNewCountMetricValid(
+            config, *metric, allAtomMatchingTrackers, {{appCrashMatcherId, 0}}, {},
+            allSlicedStateInfo, {}, invalidEntities);
+
+    EXPECT_EQ(invalidConfigReason,
+              InvalidConfigReason(INVALID_CONFIG_REASON_METRIC_STATE_LINK_FOR_SINGLE_MATCHED_FIELD,
+                                  metric->id()));
+}
+
+TEST_F(MetricsManagerUtilTest, TestSpecializedGlobalStateTreatedAsScoped) {
+    StatsdConfig config;
+    config.set_id(12345);
+
+    *config.add_state() = CreateOverlayState();
+    const int64_t stateId = config.state(0).id();
+    State* state = config.mutable_state(0);
+    auto stateMatcher = state->mutable_atom_matcher();
+    stateMatcher->set_atom_id(util::OVERLAY_STATE_CHANGED);
+    auto fvm1 = stateMatcher->add_field_value_matcher();
+    fvm1->set_field(1);  // uid
+    fvm1->set_eq_int(1000);
+
+    const int64_t appCrashMatcherId = StringToId("AppCrash");
+    *config.add_count_metric() =
+            createCountMetric("Metric", appCrashMatcherId, std::nullopt, {stateId});
+    CountMetric* metric = config.mutable_count_metric(0);
+    metric->set_id(1);
+
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfoOut;
+    map<int64_t, uint64_t> stateProtoHashes;
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+
+    bool allStatesValid = initStates(ConfigKey(0, 12345), config, /*uidMap=*/nullptr,
+                                     globalStateManager, scopedStateManager, allSlicedStateInfoOut,
+                                     stateProtoHashes, invalidEntities);
+
+    EXPECT_TRUE(allStatesValid);
+    EXPECT_EQ(invalidEntities.size(), 0);
+    EXPECT_EQ(scopedStateManager->getTrackedAtomIds().size(), 1);
+    EXPECT_EQ(globalStateManager->getTrackedAtomIds().size(), 0);
+}
+
+TEST_F(MetricsManagerUtilTest, TestMetricMultipleStateLinksForAtom) {
+    StatsdConfig config;
+    config.set_id(12345);
+
+    *config.add_state() = CreateOverlayState();
+    const int64_t stateId = config.state(0).id();
+
+    const int64_t appCrashMatcherId = StringToId("AppCrash");
+    *config.add_count_metric() =
+            createCountMetric("Metric", appCrashMatcherId, std::nullopt, {stateId});
+    CountMetric* metric = config.mutable_count_metric(0);
+    metric->set_id(1);
+    metric->set_bucket(ONE_MINUTE);
+    *metric->mutable_dimensions_in_what() = CreateDimensions(util::APP_CRASH_OCCURRED, {1, 3});
+
+    // Add first state link for OVERLAY_STATE_CHANGED
+    auto link1 = metric->add_state_link();
+    link1->set_state_atom_id(util::OVERLAY_STATE_CHANGED);
+    *link1->mutable_fields_in_what() = CreateDimensions(util::APP_CRASH_OCCURRED, {1});
+    *link1->mutable_fields_in_state() = CreateDimensions(util::OVERLAY_STATE_CHANGED, {1});
+
+    // Add second state link for the SAME atom OVERLAY_STATE_CHANGED
+    auto link2 = metric->add_state_link();
+    link2->set_state_atom_id(util::OVERLAY_STATE_CHANGED);
+    *link2->mutable_fields_in_what() = CreateDimensions(util::APP_CRASH_OCCURRED, {3});
+    *link2->mutable_fields_in_state() = CreateDimensions(util::OVERLAY_STATE_CHANGED, {2});
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    allSlicedStateInfo[stateId].atomId = util::OVERLAY_STATE_CHANGED;
+
+    vector<sp<AtomMatchingTracker>> allAtomMatchingTrackers;
+    allAtomMatchingTrackers.push_back(new SimpleAtomMatchingTracker(
+            appCrashMatcherId, 0,
+            CreateSimpleAtomMatcher("AppCrash", util::APP_CRASH_OCCURRED).simple_atom_matcher(),
+            nullptr));
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    auto invalidConfigReason = isNewCountMetricValid(config, *metric, allAtomMatchingTrackers,
+                                                     {{appCrashMatcherId, 0}}, {},
+                                                     allSlicedStateInfo, {}, invalidEntities);
+    ASSERT_TRUE(invalidConfigReason.has_value());
+    EXPECT_EQ(invalidConfigReason->reason,
+              INVALID_CONFIG_REASON_METRIC_MULTIPLE_STATE_LINKS_FOR_ATOM);
+}
+
+TEST_F(MetricsManagerUtilTest, TestMetricMultipleStatesForAtom) {
+    StatsdConfig config;
+    config.set_id(12345);
+
+    *config.add_state() = CreateOverlayState();
+    const int64_t stateId1 = config.state(0).id();
+
+    *config.add_state() = CreateOverlayState();
+    auto state2 = config.mutable_state(1);
+    state2->set_id(stateId1 + 1);
+    const int64_t stateId2 = state2->id();
+
+    const int64_t appCrashMatcherId = StringToId("AppCrash");
+    *config.add_count_metric() =
+            createCountMetric("Metric", appCrashMatcherId, std::nullopt, {stateId1, stateId2});
+    CountMetric* metric = config.mutable_count_metric(0);
+    metric->set_id(1);
+
+    unordered_map<int64_t, SlicedStateInfo> allSlicedStateInfo;
+    allSlicedStateInfo[stateId1] = {util::OVERLAY_STATE_CHANGED, std::nullopt, {}};
+    allSlicedStateInfo[stateId2] = {util::OVERLAY_STATE_CHANGED, std::nullopt, {}};
+
+    vector<sp<AtomMatchingTracker>> allAtomMatchingTrackers;
+    allAtomMatchingTrackers.push_back(new SimpleAtomMatchingTracker(
+            appCrashMatcherId, 0,
+            CreateSimpleAtomMatcher("AppCrash", util::APP_CRASH_OCCURRED).simple_atom_matcher(),
+            nullptr));
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities;
+    auto invalidConfigReason = isNewCountMetricValid(config, *metric, allAtomMatchingTrackers,
+                                                     {{appCrashMatcherId, 0}}, {},
+                                                     allSlicedStateInfo, {}, invalidEntities);
+    ASSERT_TRUE(invalidConfigReason.has_value());
+    EXPECT_EQ(invalidConfigReason->reason, INVALID_CONFIG_REASON_METRIC_MULTIPLE_STATES_FOR_ATOM);
 }
 
 TEST_F(MetricsManagerUtilTest, TestCreateDurationProducerDimensionsInWhatInvalid) {
@@ -1909,13 +2334,14 @@ TEST_F(MetricsManagerUtilTest, TestCreateDurationProducerDimensionsInWhatInvalid
 
     ConfigKey key(123, 987);
     uint64_t timeNs = 456;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     sp<UidMap> uidMap;
-    sp<MetricsManager> metricsManager =
-            new MetricsManager(key, config, timeNs, timeNs, uidMap, pullerManager,
-                               anomalyAlarmMonitor, periodicAlarmMonitor);
+    sp<MetricsManager> metricsManager = new MetricsManager(
+            key, config, timeNs, timeNs, uidMap, pullerManager, anomalyAlarmMonitor,
+            periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
 
     if (flags::partial_invalid_configs()) {
         // No Metric Initialized.
@@ -2036,13 +2462,14 @@ TEST_F(MetricsManagerUtilTest, TestSampledMetrics) {
 
     ConfigKey key(123, 987);
     uint64_t timeNs = 456;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     sp<UidMap> uidMap;
-    sp<MetricsManager> metricsManager =
-            new MetricsManager(key, config, timeNs, timeNs, uidMap, pullerManager,
-                               anomalyAlarmMonitor, periodicAlarmMonitor);
+    sp<MetricsManager> metricsManager = new MetricsManager(
+            key, config, timeNs, timeNs, uidMap, pullerManager, anomalyAlarmMonitor,
+            periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
     ASSERT_TRUE(metricsManager->isConfigValid());
     ASSERT_EQ(10, metricsManager->mAllMetricProducers.size());
 
@@ -3030,13 +3457,14 @@ TEST_F(MetricsManagerUtilTest, TestUidFields) {
 
     ConfigKey key(123, 987);
     uint64_t timeNs = 456;
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> queue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = new StatsPullerManager(queue);
     sp<AlarmMonitor> anomalyAlarmMonitor;
     sp<AlarmMonitor> periodicAlarmMonitor;
     sp<UidMap> uidMap;
-    sp<MetricsManager> metricsManager =
-            new MetricsManager(key, config, timeNs, timeNs, uidMap, pullerManager,
-                               anomalyAlarmMonitor, periodicAlarmMonitor);
+    sp<MetricsManager> metricsManager = new MetricsManager(
+            key, config, timeNs, timeNs, uidMap, pullerManager, anomalyAlarmMonitor,
+            periodicAlarmMonitor, sp<StateManager>::make(queue), queue);
     ASSERT_TRUE(metricsManager->isConfigValid());
     ASSERT_EQ(12, metricsManager->mAllMetricProducers.size());
 
@@ -3494,12 +3922,12 @@ TEST_F(MetricsManagerUtilTest, TestInitCountMetricsHasInvalidMetrics) {
     EXPECT_EQ(newMetricProducers[count1Index]->getMetricId(), count1Id);
     EXPECT_EQ(newMetricProducers[count1Index]->mConditionTrackerIndex, predicate1Index);
     EXPECT_EQ(newMetricProducers[count1Index]->mCondition, ConditionState::kUnknown);
-    EXPECT_THAT(newMetricProducers[count1Index]->getSlicedStateAtoms(),
-                UnorderedElementsAre(util::SCREEN_STATE_CHANGED));
+    EXPECT_THAT(newMetricProducers[count1Index]->mStateInfoMap,
+                UnorderedElementsAre(Pair(util::SCREEN_STATE_CHANGED, _)));
     EXPECT_EQ(newMetricProducers[count3Index]->getMetricId(), count3Id);
     EXPECT_EQ(newMetricProducers[count3Index]->mConditionTrackerIndex, -1);
     EXPECT_EQ(newMetricProducers[count3Index]->mCondition, ConditionState::kTrue);
-    EXPECT_TRUE(newMetricProducers[count3Index]->getSlicedStateAtoms().empty());
+    EXPECT_TRUE(newMetricProducers[count3Index]->mStateInfoMap.empty());
 
     EXPECT_EQ(invalidEntities.size(), 1);
     InvalidConfigReason reason =
@@ -4559,6 +4987,820 @@ TEST_F(MetricsManagerUtilTest, TestInitAlarmsHasInvalidAlarms) {
     EXPECT_EQ(reason.alarmId.value(), alarm2.id());
     ASSERT_TRUE(reason.subscriptionId.has_value());
     EXPECT_EQ(reason.subscriptionId.value(), subscription3.id());
+}
+
+TEST_F(MetricsManagerUtilTest, TestOrphanedStateTrackersRemoved) {
+    StatsdConfig config;
+
+    // State 1: Scoped, but not used by any metric.
+    State* state1 = config.add_state();
+    state1->set_id(201);
+    state1->set_atom_id(util::WAKELOCK_STATE_CHANGED);
+    config.add_scoped_state_atom()->set_atom_id(util::WAKELOCK_STATE_CHANGED);
+
+    // State 2: Scoped, used by a metric that will FAIL validation.
+    State* state2 = config.add_state();
+    state2->set_id(202);
+    state2->set_atom_id(util::SCREEN_STATE_CHANGED);
+    config.add_scoped_state_atom()->set_atom_id(util::SCREEN_STATE_CHANGED);
+
+    // State 3: Scoped, used by a metric that will fail validation (duplicate atom id for slicing).
+    State* state3 = config.add_state();
+    state3->set_id(203);
+    state3->set_atom_id(util::SCREEN_STATE_CHANGED);
+    // Note: util::SCREEN_STATE_CHANGED is already added to scoped_state_atom.
+
+    // Metric that fails validation (slices by 202 and 203, which both have atom
+    // SCREEN_STATE_CHANGED).
+    CountMetric* metric1 = config.add_count_metric();
+    metric1->set_id(301);
+    metric1->set_what(StringToId("SomeMatcher"));
+    metric1->add_slice_by_state(202);
+    metric1->add_slice_by_state(203);
+
+    auto matcher = config.add_atom_matcher();
+    matcher->set_id(StringToId("SomeMatcher"));
+    matcher->mutable_simple_atom_matcher()->set_atom_id(util::APP_CRASH_OCCURRED);
+
+    ConfigKey cfgKey(12345, 98765);
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StateManager> globalStateManager = sp<StateManager>::make(asyncTaskQueue);
+    sp<StateManager> scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+
+    sp<MockConfigMetadataProvider> provider = makeMockConfigMetadataProvider(/*enabled=*/false);
+
+    initStatsdConfig(cfgKey, config, uidMap, pullerManager, anomalyAlarmMonitor,
+                     periodicAlarmMonitor, globalStateManager, scopedStateManager, timeBaseSec,
+                     timeBaseSec, provider, allTagIdsToMatchersMap, allAtomMatchingTrackers,
+                     atomMatchingTrackerMap, allConditionTrackers, conditionTrackerMap,
+                     allMetricProducers, metricProducerMap, allAnomalyTrackers, allAlarmTrackers,
+                     conditionToMetricMap, trackerToMetricMap, trackerToConditionMap,
+                     activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+                     alertTrackerMap, metricsWithActivation, stateProtoHashes, noReportMetricIds);
+
+    // All scoped state trackers should have been removed because no valid metric producer is
+    // listening.
+    EXPECT_EQ(scopedStateManager->getStateTrackersCount(), 0);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 0);
+
+    // Now add a valid metric using state1.
+    CountMetric* metric2 = config.add_count_metric();
+    metric2->set_id(302);
+    metric2->set_what(StringToId("SomeMatcher"));
+    metric2->add_slice_by_state(201);
+
+    // reset state
+    clearData();
+    scopedStateManager = sp<StateManager>::make(asyncTaskQueue);
+
+    initStatsdConfig(cfgKey, config, uidMap, pullerManager, anomalyAlarmMonitor,
+                     periodicAlarmMonitor, globalStateManager, scopedStateManager, timeBaseSec,
+                     timeBaseSec, provider, allTagIdsToMatchersMap, allAtomMatchingTrackers,
+                     atomMatchingTrackerMap, allConditionTrackers, conditionTrackerMap,
+                     allMetricProducers, metricProducerMap, allAnomalyTrackers, allAlarmTrackers,
+                     conditionToMetricMap, trackerToMetricMap, trackerToConditionMap,
+                     activationAtomTrackerToMetricMap, deactivationAtomTrackerToMetricMap,
+                     alertTrackerMap, metricsWithActivation, stateProtoHashes, noReportMetricIds);
+
+    // State 1 should be preserved because metric2 is valid and uses it.
+    // States 2 and 3 should still be removed (orphaned).
+    EXPECT_EQ(scopedStateManager->getStateTrackersCount(), 1);
+    EXPECT_EQ(globalStateManager->getStateTrackersCount(), 0);
+}
+
+class JourneyMetricsManagerUtilTest : public InitConfigTest {
+protected:
+    static constexpr int64_t kConfigId = 12345;
+    static constexpr int64_t kMetricId = 401;
+
+    JourneyMetricProducer* parseJourneyMetricProducer(const StatsdConfig& config) {
+        EXPECT_TRUE(initConfig(config).empty());
+        if (allMetricProducers.empty()) return nullptr;
+        EXPECT_EQ(allMetricProducers[0]->getMetricType(), METRIC_TYPE_JOURNEY);
+        return static_cast<JourneyMetricProducer*>(allMetricProducers[0].get());
+    }
+
+    StatsdConfig createBasicJourneyConfig() {
+        StatsdConfig config;
+        config.set_id(kConfigId);
+        addSimpleAtomMatcher(&config, "START", 100);
+        addSimpleAtomMatcher(&config, "END", 101);
+        return config;
+    }
+
+    JourneyMetric* addBasicJourneyMetric(StatsdConfig* config) {
+        JourneyMetric* metric = config->add_journey_metric();
+        metric->set_id(kMetricId);
+        metric->mutable_start()->set_matcher_id(StringToId("START"));
+        metric->mutable_end()->set_matcher_id(StringToId("END"));
+        return metric;
+    }
+
+    void assertInvalidJourneyMetricReason(const StatsdConfig& config,
+                                          InvalidConfigReasonEnum expectedReason,
+                                          const std::vector<int64_t>& expectedMatcherIds = {},
+                                          int64_t metricId = kMetricId) {
+        auto invalidEntities = initConfig(config);
+        ASSERT_EQ(invalidEntities.size(), 1u);
+        auto it = invalidEntities.find({metricId, INVALID_ENTITY_TYPE_METRIC});
+        ASSERT_NE(it, invalidEntities.end());
+        EXPECT_EQ(it->second.reason, expectedReason);
+        ASSERT_TRUE(it->second.metricId.has_value());
+        EXPECT_EQ(it->second.metricId.value(), metricId);
+        if (!expectedMatcherIds.empty()) {
+            EXPECT_THAT(it->second.matcherIds, UnorderedElementsAreArray(expectedMatcherIds));
+        }
+    }
+};
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricDefaultTimeout) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    metric->mutable_end()->set_matcher_id(StringToId("END"));
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mTimeoutNs, JourneyMetricProducer::kDefaultTimeoutNs);
+    EXPECT_EQ(journeyProducer->mMaxActiveJourneysLimit, 800);
+    // Check that none of the event matcher infos have a link mapping.
+    for (const auto& [_, info] : journeyProducer->mJourneyEventInfoMap) {
+        EXPECT_FALSE(info.link.has_value());
+    }
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricWithSingleFieldJoinKey) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() = createSimpleFieldMatcher(100, {1});
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(101, {2});
+    *end->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {1});
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+
+    int endIndex = journeyProducer->mEndIndex;
+    ASSERT_EQ(journeyProducer->mIntermediaryIndices.size(), 0u);
+
+    ASSERT_EQ(journeyProducer->mStartJoinKeyFields.size(), 1u);
+    EXPECT_EQ(journeyProducer->mStartJoinKeyFields[0], getSimpleMatcher(100, 1));
+
+    auto endInfoIt = journeyProducer->mJourneyEventInfoMap.find(endIndex);
+    ASSERT_NE(endInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    ASSERT_TRUE(endInfoIt->second.link.has_value());
+    const auto& endLink = *endInfoIt->second.link;
+    ASSERT_EQ(endLink.metricFields.size(), 1u);
+    EXPECT_EQ(endLink.metricFields[0], getSimpleMatcher(101, 2));
+    ASSERT_EQ(endLink.conditionFields.size(), 1u);
+    EXPECT_EQ(endLink.conditionFields[0], getSimpleMatcher(100, 1));
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricWithMultiFieldJoinKey) {
+    // This test verifies parsing of a multi-field compound join key in the Start event
+    // combined with a partial link mapping in the End event.
+    // 1. The Start event defines a compound join key with two fields (field 1 and field 2).
+    // 2. The End event defines a link mapping only for a subset (field 1).
+    // During runtime, this allows the End event to trigger a partial key lookup, matching
+    // any active CUJ session whose compound session key contains the matching field 1 value
+    // (verified via HashableDimensionKey::contains()).
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() = createSimpleFieldMatcher(100, {1, 2});
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(101, {1});
+    *end->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {1});
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+
+    int endIndex = journeyProducer->mEndIndex;
+
+    ASSERT_EQ(journeyProducer->mStartJoinKeyFields.size(), 2u);
+    EXPECT_EQ(journeyProducer->mStartJoinKeyFields[0], getSimpleMatcher(100, 1));
+    EXPECT_EQ(journeyProducer->mStartJoinKeyFields[1], getSimpleMatcher(100, 2));
+
+    auto endInfoIt = journeyProducer->mJourneyEventInfoMap.find(endIndex);
+    ASSERT_NE(endInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    ASSERT_TRUE(endInfoIt->second.link.has_value());
+    const auto& endLink = *endInfoIt->second.link;
+    ASSERT_EQ(endLink.metricFields.size(), 1u);
+    EXPECT_EQ(endLink.metricFields[0], getSimpleMatcher(101, 1));
+    ASSERT_EQ(endLink.conditionFields.size(), 1u);
+    EXPECT_EQ(endLink.conditionFields[0], getSimpleMatcher(100, 1));
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricNoEndLinkAndMixIntermediaries) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+    addSimpleAtomMatcher(&config, "INTER", 102);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() = createSimpleFieldMatcher(100, {1});
+
+    // End has no link
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+
+    // Intermediary has a link
+    JourneyLinkedEvent* inter = metric->add_intermediary();
+    inter->set_matcher_id(StringToId("INTER"));
+    *inter->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(102, {3});
+    *inter->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {1});
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+
+    int endIndex = journeyProducer->mEndIndex;
+    ASSERT_EQ(journeyProducer->mIntermediaryIndices.size(), 1u);
+    int interIndex = *journeyProducer->mIntermediaryIndices.begin();
+
+    // Verify interIndex has a link, but endIndex does not
+    auto endInfoIt = journeyProducer->mJourneyEventInfoMap.find(endIndex);
+    ASSERT_NE(endInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    EXPECT_FALSE(endInfoIt->second.link.has_value());
+
+    auto interInfoIt = journeyProducer->mJourneyEventInfoMap.find(interIndex);
+    ASSERT_NE(interInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    ASSERT_TRUE(interInfoIt->second.link.has_value());
+    const auto& interLink = *interInfoIt->second.link;
+    ASSERT_EQ(interLink.metricFields.size(), 1u);
+    EXPECT_EQ(interLink.metricFields[0], getSimpleMatcher(102, 3));
+    ASSERT_EQ(interLink.conditionFields.size(), 1u);
+    EXPECT_EQ(interLink.conditionFields[0], getSimpleMatcher(100, 1));
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricMaxActiveJourneysConfig) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    metric->mutable_end()->set_matcher_id(StringToId("END"));
+    metric->set_max_active_journeys(1200);
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mMaxActiveJourneysLimit, 1200);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricMaxEventsPerJourneyConfig) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "START", 100);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    metric->mutable_end()->set_matcher_id(StringToId("END"));
+
+    // 1. Default when unset
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mMaxEventsPerJourney, 100);
+
+    // 2. Configured within range
+    clearData();
+    metric->set_max_events_per_journey(50);
+    journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mMaxEventsPerJourney, 50);
+
+    // 3. Clamped min (< 2)
+    clearData();
+    metric->set_max_events_per_journey(1);
+    journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mMaxEventsPerJourney, 2);
+
+    // 4. Clamped max (> 1000)
+    clearData();
+    metric->set_max_events_per_journey(2000);
+    journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+    EXPECT_EQ(journeyProducer->mMaxEventsPerJourney, 1000);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricMissingStart) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_end()->set_matcher_id(StringToId("END"));
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_JOURNEY_METRIC_MISSING_START);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricInvalidTimeout) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+
+    metric->set_time_out_ms(0);
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_TIMEOUT_LESS_THAN_OR_EQUAL_ZERO);
+
+    metric->set_time_out_ms(-5);
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_TIMEOUT_LESS_THAN_OR_EQUAL_ZERO);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricActivationNotSupported) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+
+    MetricActivation* activation = config.add_metric_activation();
+    activation->set_metric_id(kMetricId);
+    EventActivation* eventActivation = activation->add_event_activation();
+    eventActivation->set_atom_matcher_id(StringToId("ACTIVATE"));
+    eventActivation->set_ttl_seconds(10);
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_JOURNEY_METRIC_ACTIVATION_NOT_SUPPORTED);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartMatcherNotFound) {
+    StatsdConfig config;
+    config.set_id(kConfigId);
+    addSimpleAtomMatcher(&config, "END", 101);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    metric->mutable_end()->set_matcher_id(StringToId("END"));
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_METRIC_MATCHER_NOT_FOUND,
+                                     {StringToId("START")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricLinkWithNoJoinKey) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(101, {2});
+    *end->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {1});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_METRIC_LINK_WITH_NO_JOIN_KEY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricLinkFieldsSizeMismatch) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() = createSimpleFieldMatcher(100, {1});
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(101, {2, 3});
+    *end->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {1});
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_METRIC_LINK_FIELDS_SIZE_MISMATCH);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricLinkNotSubsetOfJoinKey) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() = createSimpleFieldMatcher(100, {1});
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() = createSimpleFieldMatcher(101, {2});
+    *end->mutable_link()->mutable_fields_in_start() = createSimpleFieldMatcher(100, {2});
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_METRIC_LINK_NOT_SUBSET_OF_JOIN_KEY);
+}
+
+TEST_F(MetricsManagerUtilTest, TestNumericValueMetricPullIntervalWithUseDiff) {
+    StatsdConfig config;
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", util::SUBSYSTEM_SLEEP_STATE);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    ValueMetric* metric = config.add_value_metric();
+    *metric = createValueMetric(/*name=*/"NumericValue", /*what=*/pulledAtomMatcher,
+                                /*valueField=*/4, /*condition=*/nullopt, /*states=*/{});
+    metric->set_pull_interval(FIVE_MINUTES);
+    metric->set_use_diff(true);
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
+
+    EXPECT_EQ(invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
+              InvalidConfigReason(INVALID_CONFIG_REASON_VALUE_METRIC_PULL_INTERVAL_WITH_USE_DIFF,
+                                  StringToId("NumericValue")));
+}
+
+TEST_F(MetricsManagerUtilTest, TestNumericValueMetricPullIntervalWithoutUseDiff) {
+    StatsdConfig config;
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", util::SUBSYSTEM_SLEEP_STATE);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    ValueMetric* metric = config.add_value_metric();
+    *metric = createValueMetric(/*name=*/"NumericValue", /*what=*/pulledAtomMatcher,
+                                /*valueField=*/4, /*condition=*/nullopt, /*states=*/{});
+    metric->set_pull_interval(FIVE_MINUTES);
+    // use_diff is unset
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
+
+    EXPECT_EQ(invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
+              InvalidConfigReason(INVALID_CONFIG_REASON_VALUE_METRIC_PULL_INTERVAL_WITH_USE_DIFF,
+                                  StringToId("NumericValue")));
+}
+
+TEST_F(MetricsManagerUtilTest, TestNumericValueMetricPullIntervalLargerThanBucket) {
+    StatsdConfig config;
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", util::SUBSYSTEM_SLEEP_STATE);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    ValueMetric* metric = config.add_value_metric();
+    *metric = createValueMetric(/*name=*/"NumericValue", /*what=*/pulledAtomMatcher,
+                                /*valueField=*/4, /*condition=*/nullopt, /*states=*/{});
+    metric->set_bucket(FIVE_MINUTES);
+    metric->set_pull_interval(TEN_MINUTES);
+    metric->set_use_diff(false);
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
+
+    EXPECT_EQ(
+            invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
+            InvalidConfigReason(INVALID_CONFIG_REASON_VALUE_METRIC_PULL_INTERVAL_LARGER_THAN_BUCKET,
+                                StringToId("NumericValue")));
+}
+
+TEST_F(MetricsManagerUtilTest, TestNumericValueMetricPullIntervalPushedAtom) {
+    StatsdConfig config;
+    auto pushedAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", SCREEN_STATE_ATOM_ID);
+    *config.add_atom_matcher() = pushedAtomMatcher;
+
+    ValueMetric* metric = config.add_value_metric();
+    *metric = createValueMetric(/*name=*/"NumericValue", /*what=*/pushedAtomMatcher,
+                                /*valueField=*/1, /*condition=*/nullopt, /*states=*/{});
+    metric->set_pull_interval(FIVE_MINUTES);
+    metric->set_use_diff(false);
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
+
+    EXPECT_EQ(invalidEntities[(InvalidEntityKey{metric->id(), INVALID_ENTITY_TYPE_METRIC})],
+              InvalidConfigReason(INVALID_CONFIG_REASON_VALUE_METRIC_PULL_INTERVAL_NOT_PULL_ATOM,
+                                  StringToId("NumericValue")));
+}
+
+TEST_F(MetricsManagerUtilTest, TestNumericValueMetricPullIntervalCTS) {
+    StatsdConfig config;
+    auto pulledAtomMatcher = CreateSimpleAtomMatcher("TestMatcher", util::SUBSYSTEM_SLEEP_STATE);
+    *config.add_atom_matcher() = pulledAtomMatcher;
+
+    ValueMetric* metric = config.add_value_metric();
+    *metric = createValueMetric(/*name=*/"NumericValue", /*what=*/pulledAtomMatcher,
+                                /*valueField=*/4, /*condition=*/nullopt, /*states=*/{});
+    metric->set_bucket(FIVE_MINUTES);
+    metric->set_pull_interval(CTS);
+    metric->set_use_diff(false);
+
+    unordered_map<InvalidEntityKey, InvalidConfigReason> invalidEntities = initConfig(config);
+
+    EXPECT_TRUE(invalidEntities.empty());
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricWithRequiredAndExcludedEvents) {
+    StatsdConfig config = createBasicJourneyConfig();
+
+    const int kRequiredMatcherIndex = 2;
+    const int kExcludedMatcherIndex = 3;
+    const int kStartJoinKeyField = 1;
+    const int kEndEventLinkField = 2;
+    const int kRequiredEventLinkField = 1;
+    const int kExcludedEventLinkField = 1;
+    const int kLinkFieldInStart = 1;
+
+    addSimpleAtomMatcher(&config, "REQUIRED", 103);
+    addSimpleAtomMatcher(&config, "EXCLUDED", 104);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() =
+            createSimpleFieldMatcher(100, {kStartJoinKeyField});
+
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_link()->mutable_fields_in_event() =
+            createSimpleFieldMatcher(101, {kEndEventLinkField});
+    *end->mutable_link()->mutable_fields_in_start() =
+            createSimpleFieldMatcher(100, {kLinkFieldInStart});
+
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("REQUIRED"));
+    *required->mutable_link()->mutable_fields_in_event() =
+            createSimpleFieldMatcher(103, {kRequiredEventLinkField});
+    *required->mutable_link()->mutable_fields_in_start() =
+            createSimpleFieldMatcher(100, {kLinkFieldInStart});
+
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("EXCLUDED"));
+    *excluded->mutable_link()->mutable_fields_in_event() =
+            createSimpleFieldMatcher(104, {kExcludedEventLinkField});
+    *excluded->mutable_link()->mutable_fields_in_start() =
+            createSimpleFieldMatcher(100, {kLinkFieldInStart});
+
+    EXPECT_TRUE(initConfig(config).empty());
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+
+    ASSERT_EQ(journeyProducer->mRequiredGroups.size(), 1u);
+    EXPECT_THAT(journeyProducer->mRequiredGroups[0], UnorderedElementsAre(kRequiredMatcherIndex));
+    EXPECT_THAT(journeyProducer->mExcludedIndices, UnorderedElementsAre(kExcludedMatcherIndex));
+
+    auto requiredInfoIt = journeyProducer->mJourneyEventInfoMap.find(kRequiredMatcherIndex);
+    ASSERT_NE(requiredInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    ASSERT_TRUE(requiredInfoIt->second.link.has_value());
+    const auto& requiredLink = *requiredInfoIt->second.link;
+    ASSERT_EQ(requiredLink.metricFields.size(), 1u);
+    EXPECT_EQ(requiredLink.metricFields[0], getSimpleMatcher(103, kRequiredEventLinkField));
+    ASSERT_EQ(requiredLink.conditionFields.size(), 1u);
+    EXPECT_EQ(requiredLink.conditionFields[0], getSimpleMatcher(100, kLinkFieldInStart));
+
+    auto excludedInfoIt = journeyProducer->mJourneyEventInfoMap.find(kExcludedMatcherIndex);
+    ASSERT_NE(excludedInfoIt, journeyProducer->mJourneyEventInfoMap.end());
+    ASSERT_TRUE(excludedInfoIt->second.link.has_value());
+    const auto& excludedLink = *excludedInfoIt->second.link;
+    ASSERT_EQ(excludedLink.metricFields.size(), 1u);
+    EXPECT_EQ(excludedLink.metricFields[0], getSimpleMatcher(104, kExcludedEventLinkField));
+    ASSERT_EQ(excludedLink.conditionFields.size(), 1u);
+    EXPECT_EQ(excludedLink.conditionFields[0], getSimpleMatcher(100, kLinkFieldInStart));
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricRequiredEventLinkWithNoJoinKey) {
+    StatsdConfig config = createBasicJourneyConfig();
+    const int kRequiredEventLinkField = 1;
+    const int kLinkFieldInStart = 1;
+
+    addSimpleAtomMatcher(&config, "REQUIRED", 103);
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("REQUIRED"));
+    *required->mutable_link()->mutable_fields_in_event() =
+            createSimpleFieldMatcher(103, {kRequiredEventLinkField});
+    *required->mutable_link()->mutable_fields_in_start() =
+            createSimpleFieldMatcher(100, {kLinkFieldInStart});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_METRIC_LINK_WITH_NO_JOIN_KEY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricExcludedEventLinkNotSubsetOfJoinKey) {
+    StatsdConfig config = createBasicJourneyConfig();
+    const int kStartJoinKeyField = 1;
+    const int kExcludedEventLinkField = 1;
+    const int kStartNotJoinKeyField = 2;
+
+    addSimpleAtomMatcher(&config, "EXCLUDED", 104);
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_join_key() =
+            createSimpleFieldMatcher(100, {kStartJoinKeyField});
+
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("EXCLUDED"));
+    *excluded->mutable_link()->mutable_fields_in_event() =
+            createSimpleFieldMatcher(104, {kExcludedEventLinkField});
+    *excluded->mutable_link()->mutable_fields_in_start() =
+            createSimpleFieldMatcher(100, {kStartNotJoinKeyField});
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_METRIC_LINK_NOT_SUBSET_OF_JOIN_KEY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartMatcherOverlapsEnd) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    metric->mutable_end()->set_matcher_id(StringToId("START"));
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_JOURNEY_METRIC_START_MATCHER_OVERLAP,
+                                     {StringToId("START")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartMatcherOverlapsIntermediary) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* inter = metric->add_intermediary();
+    inter->set_matcher_id(StringToId("START"));
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_JOURNEY_METRIC_START_MATCHER_OVERLAP,
+                                     {StringToId("START")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartMatcherOverlapsRequired) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("START"));
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_JOURNEY_METRIC_START_MATCHER_OVERLAP,
+                                     {StringToId("START")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartMatcherOverlapsExcluded) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("START"));
+
+    assertInvalidJourneyMetricReason(config,
+                                     INVALID_CONFIG_REASON_JOURNEY_METRIC_START_MATCHER_OVERLAP,
+                                     {StringToId("START")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricEndMatcherOverlapsIntermediary) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* inter = metric->add_intermediary();
+    inter->set_matcher_id(StringToId("END"));
+
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_END_MATCHER_OVERLAP, {StringToId("END")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricEndMatcherOverlapsRequired) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("END"));
+
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_END_MATCHER_OVERLAP, {StringToId("END")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricEndMatcherOverlapsExcluded) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("END"));
+
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_END_MATCHER_OVERLAP, {StringToId("END")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricRequiredAndExcludedEventsOverlap) {
+    StatsdConfig config = createBasicJourneyConfig();
+    addSimpleAtomMatcher(&config, "OVERLAPPING_EVENT", 103);
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("OVERLAPPING_EVENT"));
+
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("OVERLAPPING_EVENT"));
+
+    assertInvalidJourneyMetricReason(
+            config, INVALID_CONFIG_REASON_JOURNEY_METRIC_REQUIRED_AND_EXCLUDED_EVENT_OVERLAP,
+            {StringToId("OVERLAPPING_EVENT")});
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricUidFieldsParsed) {
+    StatsdConfig config = createBasicJourneyConfig();
+    addSimpleAtomMatcher(&config, "INTERMEDIARY", 102);
+    addSimpleAtomMatcher(&config, "REQUIRED", 103);
+    addSimpleAtomMatcher(&config, "EXCLUDED", 104);
+
+    JourneyMetric* metric = config.add_journey_metric();
+    metric->set_id(kMetricId);
+
+    // Start event with uid_fields
+    metric->mutable_start()->set_matcher_id(StringToId("START"));
+    *metric->mutable_start()->mutable_uid_fields() = createSimpleFieldMatcher(100, {1});
+
+    // End event with uid_fields
+    JourneyLinkedEvent* end = metric->mutable_end();
+    end->set_matcher_id(StringToId("END"));
+    *end->mutable_uid_fields() = createSimpleFieldMatcher(101, {2});
+
+    // Intermediary event with uid_fields
+    JourneyLinkedEvent* intermediary = metric->add_intermediary();
+    intermediary->set_matcher_id(StringToId("INTERMEDIARY"));
+    *intermediary->mutable_uid_fields() = createSimpleFieldMatcher(102, {3});
+
+    // Required event with uid_fields
+    OrJourneyEventGroup* requiredGroup = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = requiredGroup->add_events();
+    required->set_matcher_id(StringToId("REQUIRED"));
+    *required->mutable_uid_fields() = createSimpleFieldMatcher(103, {4});
+
+    // Excluded event with uid_fields
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("EXCLUDED"));
+    *excluded->mutable_uid_fields() = createSimpleFieldMatcher(104, {5});
+
+    JourneyMetricProducer* journeyProducer = parseJourneyMetricProducer(config);
+    ASSERT_NE(journeyProducer, nullptr);
+
+    EXPECT_THAT(journeyProducer->mUidFields,
+                UnorderedElementsAre(getSimpleMatcher(100, 1), getSimpleMatcher(101, 2),
+                                     getSimpleMatcher(102, 3), getSimpleMatcher(103, 4),
+                                     getSimpleMatcher(104, 5)));
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricStartUidFields_PositionANY) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    *metric->mutable_start()->mutable_uid_fields() =
+            CreateRepeatedDimensions(100, {1}, {Position::ANY});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_UID_FIELDS_WITH_POSITION_ANY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricEndUidFields_PositionANY) {
+    StatsdConfig config = createBasicJourneyConfig();
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    *metric->mutable_end()->mutable_uid_fields() =
+            CreateRepeatedDimensions(101, {1}, {Position::ANY});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_UID_FIELDS_WITH_POSITION_ANY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricIntermediaryUidFields_PositionANY) {
+    StatsdConfig config = createBasicJourneyConfig();
+    addSimpleAtomMatcher(&config, "INTERMEDIARY", 102);
+
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* intermediary = metric->add_intermediary();
+    intermediary->set_matcher_id(StringToId("INTERMEDIARY"));
+    *intermediary->mutable_uid_fields() = CreateRepeatedDimensions(102, {1}, {Position::ANY});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_UID_FIELDS_WITH_POSITION_ANY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricRequiredUidFields_PositionANY) {
+    StatsdConfig config = createBasicJourneyConfig();
+    addSimpleAtomMatcher(&config, "REQUIRED", 103);
+
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    OrJourneyEventGroup* group = metric->add_and_required_groups();
+    JourneyLinkedEvent* required = group->add_events();
+    required->set_matcher_id(StringToId("REQUIRED"));
+    *required->mutable_uid_fields() = CreateRepeatedDimensions(103, {1}, {Position::ANY});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_UID_FIELDS_WITH_POSITION_ANY);
+}
+
+TEST_F(JourneyMetricsManagerUtilTest, TestJourneyMetricExcludedUidFields_PositionANY) {
+    StatsdConfig config = createBasicJourneyConfig();
+    addSimpleAtomMatcher(&config, "EXCLUDED", 104);
+
+    JourneyMetric* metric = addBasicJourneyMetric(&config);
+    JourneyLinkedEvent* excluded = metric->add_excluded_events();
+    excluded->set_matcher_id(StringToId("EXCLUDED"));
+    *excluded->mutable_uid_fields() = CreateRepeatedDimensions(104, {1}, {Position::ANY});
+
+    assertInvalidJourneyMetricReason(config, INVALID_CONFIG_REASON_UID_FIELDS_WITH_POSITION_ANY);
 }
 
 }  // namespace statsd

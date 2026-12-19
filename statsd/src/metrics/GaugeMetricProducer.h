@@ -16,18 +16,19 @@
 
 #pragma once
 
-#include <unordered_map>
-
 #include <android/util/ProtoOutputStream.h>
 #include <gtest/gtest_prod.h>
+
+#include <unordered_map>
+
 #include "../condition/ConditionTracker.h"
 #include "../external/PullDataReceiver.h"
 #include "../external/StatsPullerManager.h"
-#include "../matchers/matcher_util.h"
 #include "../matchers/EventMatcherWizard.h"
+#include "../matchers/matcher_util.h"
+#include "../stats_util.h"
 #include "MetricProducer.h"
 #include "src/statsd_config.pb.h"
-#include "../stats_util.h"
 
 namespace android {
 namespace os {
@@ -67,11 +68,10 @@ public:
             const int pullTagId, int triggerAtomId, int atomId, const int64_t timeBaseNs,
             int64_t startTimeNs, const sp<StatsPullerManager>& pullerManager,
             const wp<ConfigMetadataProvider> configMetadataProvider,
+            const StateInfoMap& stateInfoMap,
             const std::unordered_map<int, std::shared_ptr<Activation>>& eventActivationMap = {},
             const std::unordered_map<int, std::vector<std::shared_ptr<Activation>>>&
                     eventDeactivationMap = {},
-            const std::vector<int>& slicedStateAtoms = {},
-            const std::unordered_map<int, std::unordered_map<int, int64_t>>& stateGroupMap = {},
             const size_t dimensionSoftLimit = StatsdStats::kDimensionKeySizeSoftLimit,
             const size_t dimensionHardLimit = StatsdStats::kDimensionKeySizeHardLimit);
 
@@ -84,14 +84,14 @@ public:
     // Determine if metric needs to pull
     bool isPullNeeded() const override {
         std::lock_guard lock(mMutex);
-        return mIsActive && (mCondition == ConditionState::kTrue) &&
-               shouldKeepRandomSample(mPullProbability);
+        return isPullNeededLocked();
     };
 
     // GaugeMetric needs to immediately trigger another pull when we create the partial bucket.
     void notifyAppUpgradeInternalLocked(int64_t eventTimeNs) override {
         flushLocked(eventTimeNs);
-        if (mIsPulled && mSamplingType == GaugeMetric::RANDOM_ONE_SAMPLE && mIsActive) {
+        if (mIsPulled && mSamplingType == GaugeMetric::RANDOM_ONE_SAMPLE &&
+            mInternalActivationState.isActive) {
             pullAndMatchEventsLocked(eventTimeNs);
         }
     };
@@ -101,7 +101,8 @@ public:
         ATRACE_CALL();
         std::lock_guard lock(mMutex);
         flushLocked(eventTimeNs);
-        if (mIsPulled && mSamplingType == GaugeMetric::RANDOM_ONE_SAMPLE && mIsActive) {
+        if (mIsPulled && mSamplingType == GaugeMetric::RANDOM_ONE_SAMPLE &&
+            mInternalActivationState.isActive) {
             pullAndMatchEventsLocked(eventTimeNs);
         }
     };
@@ -114,6 +115,8 @@ public:
                         const HashableDimensionKey& primaryKey, const FieldValue& oldState,
                         const FieldValue& newState) override;
 
+    std::shared_ptr<AsyncToken> prepareForAsyncEvent(const PrepareAsyncParams& params) override;
+
 protected:
     void onMatchedLogEventInternalLocked(
             const size_t matcherIndex, const MetricDimensionKey& eventKey,
@@ -121,9 +124,10 @@ protected:
             const std::map<int, HashableDimensionKey>& statePrimaryKeys) override;
 
 private:
-    void onDumpReportLocked(const int64_t dumpTimeNs, const bool include_current_partial_bucket,
-                            const bool erase_data, const DumpLatency dumpLatency,
-                            std::set<std::string>* str_set, std::set<int32_t>& usedUids,
+    void onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
+                            const bool include_current_partial_bucket, const bool erase_data,
+                            const DumpLatency dumpLatency, std::set<std::string>* str_set,
+                            std::set<int32_t>& usedUids,
                             android::util::ProtoOutputStream* protoOutput) override;
     void clearPastBucketsLocked(const int64_t dumpTimeNs) override;
 
@@ -150,6 +154,13 @@ private:
 
     void prepareFirstBucketLocked() override;
 
+    void onDecrementAsyncCountLocked(const int64_t timestampNs, bool snapshotted) override;
+
+    bool isPullNeededLocked() const {
+        return mInternalActivationState.isActive && (mCondition == ConditionState::kTrue) &&
+               shouldKeepRandomSample(mPullProbability);
+    }
+
     // Only call if mCondition == ConditionState::kTrue && metric is active.
     void pullAndMatchEventsLocked(const int64_t timestampNs);
 
@@ -175,6 +186,12 @@ private:
             std::unordered_map<int, std::vector<int>>& deactivationAtomTrackerToMetricMap,
             std::vector<int>& metricsWithActivation) override;
 
+    bool shouldPullOnConditionChangedLocked(const bool conditionMet) const;
+
+    bool shouldPullOnSlicedConditionChangedLocked(const bool overallCondition) const;
+
+    bool shouldPullOnFirstBucketLocked() const;
+
     inline bool isRandomNSamples() const {
         return (mTriggerAtomId == -1 && mSamplingType == GaugeMetric::FIRST_N_SAMPLES) ||
                mSamplingType == GaugeMetric::RANDOM_ONE_SAMPLE;
@@ -197,9 +214,6 @@ private:
 
     // tagId for output atom
     const int mAtomId;
-
-    // if this is pulled metric
-    const bool mIsPulled;
 
     // Save the past buckets and we can clear when the StatsLogReport is dumped.
     std::unordered_map<MetricDimensionKey, std::vector<GaugeBucket>> mPastBuckets;

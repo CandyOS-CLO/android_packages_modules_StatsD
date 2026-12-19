@@ -20,6 +20,7 @@
 #include <aidl/android/os/IStatsCompanionService.h>
 #include <utils/RefBase.h>
 
+#include <functional>
 #include <list>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "PullUidProvider.h"
 #include "StatsPuller.h"
 #include "ThreadSafeQueue.h"
+#include "async/AsyncTaskQueue.h"
 #include "guardrail/StatsdStats.h"
 #include "logd/LogEvent.h"
 #include "packages/UidMap.h"
@@ -62,7 +64,7 @@ typedef struct PullerKey {
 
 class StatsPullerManager : public virtual RefBase {
 public:
-    StatsPullerManager();
+    StatsPullerManager(const sp<AsyncTaskQueue>& queue);
 
     virtual ~StatsPullerManager() {
     }
@@ -96,6 +98,16 @@ public:
         std::vector<std::shared_ptr<LogEvent>> data;
     } PulledInfo;
 
+    struct ReceiverNotification {
+        sp<PullDataReceiver> receiver;
+        std::vector<std::shared_ptr<LogEvent>> data;
+        PullResult result;
+        int64_t timestampNs;
+    };
+
+    // Values smaller than this may require to update the alarm.
+    static constexpr int64_t NO_ALARM_UPDATE = INT64_MAX;
+
     // Registers a receiver for tagId. It will be pulled on the nextPullTimeNs
     // and then every intervalNs thereafter.
     virtual void RegisterReceiver(int tagId, const ConfigKey& configKey,
@@ -115,10 +127,16 @@ public:
     virtual void UnregisterPullUidProvider(const ConfigKey& configKey,
                                            const wp<PullUidProvider>& provider);
 
+    using Clock = std::function<int64_t()>;
+
+    void setClock(Clock clock);
+
     // Verify if we know how to pull for this matcher
     bool PullerForMatcherExists(int tagId) const;
 
-    void OnAlarmFired(int64_t elapsedTimeNs);
+    void triggerPullAlarm(int64_t elapsedTimeNs = 0);
+
+    int64_t SetPullTimeCallback(std::function<void(int64_t)> callback);
 
     // Pulls the most recent data.
     // The data may be served from cache if consecutive pulls come within
@@ -144,6 +162,8 @@ public:
     // Clear pull data cache if it is beyond respective cool down time.
     int ClearPullerCacheIfNecessary(int64_t timestampNs);
 
+    void clearPullerCacheIfNecessaryAsync(int64_t timestampNs);
+
     void SetStatsCompanionService(
             const std::shared_ptr<IStatsCompanionService>& statsCompanionService);
 
@@ -151,6 +171,12 @@ public:
                                   const int64_t timeoutNs,
                                   const std::vector<int32_t>& additiveFields,
                                   const std::shared_ptr<IPullAtomCallback>& callback);
+
+    // For testing only. Ignores kMinCooldownNs and kMaxTimeoutNs for tests.
+    void RegisterPullAtomCallbackForTest(const int uid, const int32_t atomTag, int64_t coolDownNs,
+                                         const int64_t timeoutNs,
+                                         const std::vector<int32_t>& additiveFields,
+                                         const std::shared_ptr<IPullAtomCallback>& callback);
 
     void UnregisterPullAtomCallback(const int uid, const int32_t atomTag);
 
@@ -178,16 +204,32 @@ private:
 
     void initPullerQueue(ThreadSafeQueue<PullerParams>& pullerQueue,
                          std::queue<PulledInfo>& pulledData, int64_t elapsedTimeNs,
-                         int64_t& minNextPullTimeNs);
+                         int64_t& minNextPullTimeNs,
+                         std::vector<ReceiverNotification>& notifications);
 
-    void onAlarmFiredSynchronous(const int64_t elapsedTimeNs, const int64_t wallClockNs,
-                                 int64_t& minNextPullTimeNs);
+    void RegisterPullAtomCallbackLocked(const int uid, const int32_t atomTag, int64_t coolDownNs,
+                                        const int64_t timeoutNs,
+                                        const std::vector<int32_t>& additiveFields,
+                                        const std::shared_ptr<IPullAtomCallback>& callback);
+
     // locks for data receiver and StatsCompanionService changes
     std::mutex mLock;
 
+    void OnAlarmFired(int64_t elapsedTimeNs);
+
     void updateAlarmLocked();
 
+    void triggerPullAlarmAsync(
+            int64_t elapsedTimeNs,
+            std::shared_ptr<aidl::android::os::IStatsCompanionService> statsCompanionService);
+
     int64_t mNextPullTimeNs;
+
+    sp<AsyncTaskQueue> mAsyncTaskQueue;
+
+    std::function<void(int64_t)> mPullTimeCallback;
+
+    Clock mClock;
 
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTrigger);
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestFirstNSamplesPulledNoTriggerWithActivation);
@@ -197,15 +239,24 @@ private:
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestRandomSamplePulledEventsNoCondition);
     FRIEND_TEST(GaugeMetricE2ePulledTest, TestSliceByStates);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents);
+    FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_Async);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_LateAlarm);
     FRIEND_TEST(ValueMetricE2eTest, TestPulledEvents_WithActivation);
 
     FRIEND_TEST(StatsLogProcessorTest, TestPullUidProviderSetOnConfigUpdate);
+    FRIEND_TEST(StatsLogProcessorTest, TestLogEventTriggeredPulledAlarm);
 
     FRIEND_TEST(ConfigUpdateE2eTest, TestGaugeMetric);
     FRIEND_TEST(ConfigUpdateE2eTest, TestValueMetric);
 
     FRIEND_TEST(StatsPullerManagerTest, TestSameAtomIsPulledInABatch);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredMultipleReceivers);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredMultiplePulls);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredNoPullerForUidNotesPullerNotFound);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredNoUidProviderUpdatesNextPullTime);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredMultipleUidsSelectsFirstUid);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredUidsNotRegisteredInPullAtomCallback);
+    FRIEND_TEST(StatsPullerManagerTest, TestOnAlarmFiredNoPulls);
 };
 
 }  // namespace statsd

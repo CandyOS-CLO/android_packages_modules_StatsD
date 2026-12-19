@@ -1,4 +1,5 @@
 rule com.google.protobuf.** internal.@0
+rule android.aconfig.** internal.@0
 rule android.anr.** internal.@0
 rule android.app.** internal.@0
 rule android.bluetooth.** internal.@0
@@ -29,6 +30,7 @@ rule android.uwb.** internal.@0
 rule android.view.** internal.@0
 rule com.android.incident.** internal.@0
 rule com.android.internal.os.** internal.@0
+rule com.android.os.statsd.flags.** @0
 rule com.android.os.** internal.@0
 rule com.android.remoteprovisioner.** internal.@0
 rule com.android.server.connectivity.** internal.@0

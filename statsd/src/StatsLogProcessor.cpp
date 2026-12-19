@@ -20,7 +20,9 @@
 #include "StatsLogProcessor.h"
 
 #include <android-base/file.h>
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
+#include <com_android_os_statsd_flags.h>
 #include <cutils/multiuser.h>
 #include <src/active_config_list.pb.h>
 #include <src/experiment_ids.pb.h>
@@ -28,6 +30,7 @@
 #include <random>
 
 #include "StatsService.h"
+#include "async/AsyncTaskQueue.h"
 #include "external/StatsPullerManager.h"
 #include "flags/FlagProvider.h"
 #include "guardrail/StatsdStats.h"
@@ -38,6 +41,8 @@
 #include "stats_util.h"
 #include "statslog_statsd.h"
 #include "storage/StorageManager.h"
+#include "utils/DbUtils.h"
+#include "utils/ScopedLogEventTimeLogger.h"
 #include "utils/api_tracing.h"
 
 using namespace android;
@@ -50,9 +55,11 @@ using android::util::FIELD_TYPE_INT64;
 using android::util::FIELD_TYPE_MESSAGE;
 using android::util::FIELD_TYPE_STRING;
 using android::util::ProtoOutputStream;
+using std::make_unique;
 using std::optional;
 using std::set;
 using std::shared_ptr;
+using std::unique_ptr;
 using std::unordered_set;
 using std::vector;
 
@@ -61,6 +68,8 @@ namespace os {
 namespace statsd {
 
 using aidl::android::os::IStatsQueryCallback;
+
+namespace flags = com::android::os::statsd::flags;
 
 // for ConfigMetricsReportList
 const int FIELD_ID_CONFIG_KEY = 1;
@@ -81,6 +90,8 @@ const int FIELD_ID_DUMP_REPORT_REASON = 8;
 const int FIELD_ID_STRINGS = 9;
 const int FIELD_ID_DATA_CORRUPTED_REASON = 11;
 const int FIELD_ID_ESTIMATED_DATA_BYTES = 12;
+const int FIELD_ID_BUILD_FINGERPRINT_BEFORE_REBOOT = 14;
+const int FIELD_ID_TEST_FLAG = 15;
 
 // for ActiveConfigList
 const int FIELD_ID_ACTIVE_CONFIG_LIST_CONFIG = 1;
@@ -100,11 +111,10 @@ constexpr const char* kPermissionUsage = "android.permission.PACKAGE_USAGE_STATS
 namespace {
 
 const char* getOnLogEventCallName(int32_t tagId) {
-    static std::string name;
+    thread_local char buf[32];
     // to avoid new string allocation on each call
-    name.reserve(30);
-    name = "OnLogEvent-" + std::to_string(tagId);
-    return name.c_str();
+    snprintf(buf, sizeof(buf), "OnLogEvent-%d", tagId);
+    return buf;
 }
 
 int generate_rand_int() {
@@ -122,7 +132,8 @@ StatsLogProcessor::StatsLogProcessor(
         const std::function<bool(const int&, const vector<int64_t>&)>& activateBroadcast,
         const std::function<void(const ConfigKey&, const string&, const vector<int64_t>&)>&
                 sendRestrictedMetricsBroadcast,
-        const std::shared_ptr<AtomsInUseChangeListener>& atomsInUseChangeListener)
+        const std::shared_ptr<AtomsInUseChangeListener>& atomsInUseChangeListener,
+        const sp<StateManager>& globalStateManager, const sp<AsyncTaskQueue>& asyncTaskQueue)
     : mLastTtlTime(0),
       mLastFlushRestrictedTime(0),
       mLastDbGuardrailEnforcementTime(0),
@@ -134,18 +145,44 @@ StatsLogProcessor::StatsLogProcessor(
       mAnomalyAlarmMonitor(anomalyAlarmMonitor),
       mPeriodicAlarmMonitor(periodicAlarmMonitor),
       mAtomsInUseChangeListener(atomsInUseChangeListener),
+      mGlobalStateManager(globalStateManager),
       mSendBroadcast(sendBroadcast),
       mSendActivationBroadcast(activateBroadcast),
       mSendRestrictedMetricsBroadcast(sendRestrictedMetricsBroadcast),
       mTimeBaseNs(timeBaseNs),
       mLargestTimestampSeen(0),
-      mLastTimestampSeen(0) {
+      mLastTimestampSeen(0),
+      mAsyncTaskQueue(asyncTaskQueue) {
     mPullerManager->ForceClearPullerCache();
     // It is safe called locked version at constructor - no concurrent access possible
     updateAtomIdsInUseLocked();
+
+    if (flags::async_pulls()) {
+        mAsyncEventReaderThread = make_unique<std::thread>([this] { processAsyncEvents(); });
+        if (mAsyncEventReaderThread) {
+            pthread_setname_np(mAsyncEventReaderThread->native_handle(), "statsd.async");
+        }
+    }
+}
+
+void StatsLogProcessor::onFirstRef() {
+    mNextPullTimeNs = mPullerManager->SetPullTimeCallback(
+            [this](int64_t nextPullTimeNs) { updateNextPullTime(nextPullTimeNs); });
+}
+
+void StatsLogProcessor::updateNextPullTime(int64_t nextPullTimeNs) {
+    std::lock_guard lock(mPullAlarmMutex);
+    mNextPullTimeNs = nextPullTimeNs;
 }
 
 StatsLogProcessor::~StatsLogProcessor() {
+    if (mPullerManager != nullptr) {
+        mPullerManager->SetPullTimeCallback(nullptr);
+    }
+    if (mAsyncEventReaderThread != nullptr) {
+        stopProcessingAsyncEvents();
+        mAsyncEventReaderThread->join();
+    }
 }
 
 static void flushProtoToBuffer(ProtoOutputStream& proto, vector<uint8_t>* outData) {
@@ -431,6 +468,7 @@ void StatsLogProcessor::OnLogEvent(LogEvent* event) {
 }
 
 void StatsLogProcessor::OnLogEvent(LogEvent* event, int64_t elapsedRealtimeNs) {
+    ScopedLogEventTimeLogger timeLogger(event->GetEventUptimeNs());
     const int64_t eventElapsedTimeNs = event->GetElapsedTimestampNs();
     const int atomId = event->GetTagId();
 
@@ -467,8 +505,16 @@ void StatsLogProcessor::OnLogEvent(LogEvent* event, int64_t elapsedRealtimeNs) {
         mapIsolatedUidToHostUidIfNecessaryLocked(event);
     }
 
-    if (mLogSourceHandler->checkLogCredentials(event->GetUid(), event->GetTagId())) {
-        StateManager::getInstance().onLogEvent(*event);
+    if (mLogSourceHandler->checkLogCredentials(event->GetUid(), atomId)) {
+        if (atomId == util::STATS_SOCKET_LOSS_REPORTED) {
+            // Hard coded logic to handle socket loss info to highlight metric corruption reason
+            const optional<SocketLossInfo>& lossInfo = toSocketLossInfo(*event);
+            if (lossInfo) {
+                mGlobalStateManager->onLogEventLost(*lossInfo);
+            }
+        } else {
+            mGlobalStateManager->onLogEvent(*event);
+        }
     }
 
     if (mMetricsManagers.empty()) {
@@ -489,9 +535,29 @@ void StatsLogProcessor::OnLogEvent(LogEvent* event, int64_t elapsedRealtimeNs) {
         informAnomalyAlarmFiredLocked(NanoToMillis(elapsedRealtimeNs));
     }
 
+    bool triggerPull = false;
+    {
+        std::lock_guard pullAlarmLock(mPullAlarmMutex);
+        if (mNextPullTimeNs != StatsPullerManager::NO_ALARM_UPDATE &&
+            elapsedRealtimeNs >= mNextPullTimeNs) {
+            if (mNextPullTimeNs != mLastTriggeredPullTimeNs) {
+                triggerPull = true;
+                mLastTriggeredPullTimeNs = mNextPullTimeNs;
+            }
+        }
+    }
+    if (triggerPull) {
+        VLOG("Informing pull alarm at time %lld", (long long)elapsedRealtimeNs);
+        mPullerManager->triggerPullAlarm();
+    }
+
     const int64_t curTimeSec = NanoToSeconds(elapsedRealtimeNs);
     if (curTimeSec - mLastPullerCacheClearTimeSec > StatsdStats::kPullerCacheClearIntervalSec) {
-        mPullerManager->ClearPullerCacheIfNecessary(curTimeSec * NS_PER_SEC);
+        if (flags::async_pulls()) {
+            mPullerManager->clearPullerCacheIfNecessaryAsync(curTimeSec * NS_PER_SEC);
+        } else {
+            mPullerManager->ClearPullerCacheIfNecessary(curTimeSec * NS_PER_SEC);
+        }
         mLastPullerCacheClearTimeSec = curTimeSec;
     }
 
@@ -506,7 +572,8 @@ void StatsLogProcessor::OnLogEvent(LogEvent* event, int64_t elapsedRealtimeNs) {
     std::unordered_set<int> uidsWithActiveConfigsChanged;
     std::unordered_map<int, vector<int64_t>> activeConfigsPerUid;
 
-    // pass the event to metrics managers.
+    // Pass the event to metrics managers. ScopedStateManager (if present) receives events within
+    // MetricsManager::onLogEvent.
     for (auto& pair : mMetricsManagers) {
         if (event->isRestricted() && !pair.second->hasRestrictedMetricsDelegate()) {
             continue;
@@ -582,15 +649,31 @@ void StatsLogProcessor::GetActiveConfigsLocked(const int uid, vector<int64_t>& o
 void StatsLogProcessor::OnConfigUpdated(const int64_t timestampNs, const int64_t wallClockNs,
                                         const ConfigKey& key, const StatsdConfig& config,
                                         bool modularUpdate) {
+    if (flags::async_pulls()) {
+        OnConfigUpdatedAsync(timestampNs, wallClockNs, key, config, modularUpdate);
+        return;
+    }
     ATRACE_CALL();
     std::lock_guard lock(mMetricsMutex);
-    WriteDataToDiskLocked(key, timestampNs, wallClockNs, CONFIG_UPDATED, NO_TIME_CONSTRAINTS);
     OnConfigUpdatedLocked(timestampNs, key, config, modularUpdate);
 }
 
 void StatsLogProcessor::OnConfigUpdated(const int64_t timestampNs, const ConfigKey& key,
                                         const StatsdConfig& config, bool modularUpdate) {
     OnConfigUpdated(timestampNs, getWallClockNs(), key, config, modularUpdate);
+}
+
+void StatsLogProcessor::OnConfigUpdatedAsync(const int64_t timestampNs, const int64_t wallClockNs,
+                                             const ConfigKey& key, const StatsdConfig& config,
+                                             bool modularUpdate) {
+    ATRACE_CALL();
+    std::lock_guard lock(mMetricsMutex);
+    pushSynchronous(
+            *mAsyncTaskQueue,
+            [this, timestampNs, key, config, modularUpdate]() {
+                OnConfigUpdatedLocked(timestampNs, key, config, modularUpdate);
+            },
+            []() { ALOGW("OnConfigUpdatedAsync timed out"); }, /*bypassLimit=*/true);
 }
 
 void StatsLogProcessor::OnConfigUpdatedLocked(const int64_t timestampNs, const ConfigKey& key,
@@ -613,9 +696,9 @@ void StatsLogProcessor::OnConfigUpdatedLocked(const int64_t timestampNs, const C
     }
     // Create new config if this is not a modular update or if this is a new config.
     if (!modularUpdate || it == mMetricsManagers.end()) {
-        sp<MetricsManager> newMetricsManager =
-                new MetricsManager(key, config, mTimeBaseNs, timestampNs, mUidMap, mPullerManager,
-                                   mAnomalyAlarmMonitor, mPeriodicAlarmMonitor);
+        sp<MetricsManager> newMetricsManager = new MetricsManager(
+                key, config, mTimeBaseNs, timestampNs, mUidMap, mPullerManager,
+                mAnomalyAlarmMonitor, mPeriodicAlarmMonitor, mGlobalStateManager, mAsyncTaskQueue);
         configValid = newMetricsManager->isConfigValid();
         if (configValid) {
             newMetricsManager->init();
@@ -641,8 +724,9 @@ void StatsLogProcessor::OnConfigUpdatedLocked(const int64_t timestampNs, const C
         }
     } else {
         // Preserve the existing MetricsManager, update necessary components and metadata in place.
-        configValid = it->second->updateConfig(config, mTimeBaseNs, timestampNs,
-                                               mAnomalyAlarmMonitor, mPeriodicAlarmMonitor);
+        configValid =
+                it->second->updateConfig(config, mTimeBaseNs, timestampNs, mAnomalyAlarmMonitor,
+                                         mPeriodicAlarmMonitor, mGlobalStateManager);
         if (configValid && it->second->hasRestrictedMetricsDelegate()) {
             mSendRestrictedMetricsBroadcast(key, it->second->getRestrictedMetricsDelegate(),
                                             it->second->getAllMetricIds());
@@ -671,18 +755,20 @@ void StatsLogProcessor::OnConfigUpdatedLocked(const int64_t timestampNs, const C
         mUidMap->OnConfigRemoved(key);
     }
 
+    mGlobalStateManager->trimStateTrackers();
+
     updateAtomIdsInUseLocked();
 }
 
-size_t StatsLogProcessor::GetMetricsSize(const ConfigKey& key) const {
+MetricsManager::ByteSizeInfo StatsLogProcessor::GetMetricsSize(const ConfigKey& key) const {
     ATRACE_CALL();
     std::lock_guard lock(mMetricsMutex);
     auto it = mMetricsManagers.find(key);
     if (it == mMetricsManagers.end()) {
         ALOGW("Config source %s does not exist", key.ToString().c_str());
-        return 0;
+        return MetricsManager::ByteSizeInfo();
     }
-    return it->second->byteSize();
+    return it->second->getByteSizeInfo();
 }
 
 void StatsLogProcessor::dumpStates(int out, bool verbose) const {
@@ -766,6 +852,13 @@ void StatsLogProcessor::onDumpReport(const ConfigKey& key, const int64_t dumpTim
                                      const bool include_current_partial_bucket,
                                      const bool erase_data, const DumpReportReason dumpReportReason,
                                      const DumpLatency dumpLatency, vector<uint8_t>* outData) {
+    if (flags::async_pulls()) {
+        waitForAsyncQueueAndDumpReport(key, dumpTimeStampNs, wallClockNs,
+                                       include_current_partial_bucket, erase_data, dumpReportReason,
+                                       dumpLatency, outData);
+        return;
+    }
+
     ProtoOutputStream proto;
     onDumpReport(key, dumpTimeStampNs, wallClockNs, include_current_partial_bucket, erase_data,
                  dumpReportReason, dumpLatency, &proto);
@@ -774,6 +867,32 @@ void StatsLogProcessor::onDumpReport(const ConfigKey& key, const int64_t dumpTim
         flushProtoToBuffer(proto, outData);
         VLOG("output data size %zu", outData->size());
     }
+}
+
+void StatsLogProcessor::waitForAsyncQueueAndDumpReport(
+        const ConfigKey& key, const int64_t dumpTimeStampNs, const int64_t wallClockNs,
+        const bool include_current_partial_bucket, const bool erase_data,
+        const DumpReportReason dumpReportReason, const DumpLatency dumpLatency,
+        vector<uint8_t>* outData) {
+    std::atomic_bool isOutDataValid(true);
+    pushSynchronous(
+            *mAsyncTaskQueue,
+            [this, key, dumpTimeStampNs, wallClockNs, include_current_partial_bucket, erase_data,
+             dumpReportReason, dumpLatency, outData]() {
+                ProtoOutputStream proto;
+                onDumpReport(key, dumpTimeStampNs, wallClockNs, include_current_partial_bucket,
+                             erase_data, dumpReportReason, dumpLatency, &proto);
+
+                if (outData != nullptr) {
+                    flushProtoToBuffer(proto, outData);
+                    VLOG("output data size %zu", outData->size());
+                }
+            },
+            [&isOutDataValid]() {
+                ALOGW("onDumpReportAsync timed out");
+                isOutDataValid = false;
+            },
+            /*bypassLimit=*/true);
 }
 
 /*
@@ -820,7 +939,7 @@ void StatsLogProcessor::onConfigMetricsReportLocked(
     std::set<string> strSet;
     std::set<int32_t> usedUids;
 
-    int64_t totalSize = it->second->byteSize();
+    int64_t totalSize = it->second->getByteSizeInfo().totalBytes;
 
     ProtoOutputStream tempProto;
     // First, fill in ConfigMetricsReport using current data on memory, which
@@ -850,6 +969,18 @@ void StatsLogProcessor::onConfigMetricsReportLocked(
                     (long long)wallClockNs);
     // Dump report reason
     tempProto.write(FIELD_TYPE_INT32 | FIELD_ID_DUMP_REPORT_REASON, dumpReportReason);
+
+    if (flags::add_build_id_before_reboot()) {
+        if (dataSavedOnDisk) {
+            const string fingerprint = android::base::GetProperty("ro.build.fingerprint", "");
+            tempProto.write(FIELD_TYPE_STRING | FIELD_ID_BUILD_FINGERPRINT_BEFORE_REBOOT,
+                            fingerprint);
+        }
+    }
+
+    if (flags::test_flag()) {
+        tempProto.write(FIELD_TYPE_BOOL | FIELD_ID_TEST_FLAG, true);
+    }
 
     for (const auto& str : strSet) {
         tempProto.write(FIELD_TYPE_STRING | FIELD_COUNT_REPEATED | FIELD_ID_STRINGS, str);
@@ -909,7 +1040,22 @@ void StatsLogProcessor::resetIfConfigTtlExpiredLocked(const int64_t eventTimeNs)
 
 void StatsLogProcessor::OnConfigRemoved(const ConfigKey& key) {
     ATRACE_CALL();
+    if (flags::async_pulls()) {
+        OnConfigRemovedAsync(key);
+        return;
+    }
     std::lock_guard lock(mMetricsMutex);
+    OnConfigRemovedLocked(key);
+}
+
+void StatsLogProcessor::OnConfigRemovedAsync(const ConfigKey& key) {
+    std::lock_guard lock(mMetricsMutex);
+    pushSynchronous(
+            *mAsyncTaskQueue, [this, key]() { OnConfigRemovedLocked(key); },
+            []() { ALOGW("OnConfigRemovedAsync timed out"); }, /*bypassLimit=*/true);
+}
+
+void StatsLogProcessor::OnConfigRemovedLocked(const ConfigKey& key) {
     auto it = mMetricsManagers.find(key);
     if (it != mMetricsManagers.end()) {
         WriteDataToDiskLocked(key, getElapsedRealtimeNs(), getWallClockNs(), CONFIG_REMOVED,
@@ -921,6 +1067,7 @@ void StatsLogProcessor::OnConfigRemoved(const ConfigKey& key) {
         }
         mMetricsManagers.erase(it);
         mUidMap->OnConfigRemoved(key);
+        mGlobalStateManager->trimStateTrackers();
     }
     StatsdStats::getInstance().noteConfigRemoved(key);
 
@@ -1176,20 +1323,22 @@ void StatsLogProcessor::flushIfNecessaryLocked(const ConfigKey& key,
         }
     }
 
-    // We suspect that the byteSize() computation is expensive, so we set a rate limit.
-    size_t totalBytes = metricsManager.byteSize();
+    // We suspect that the getByteSizeInfo() computation is expensive, so we set a rate limit.
+    MetricsManager::ByteSizeInfo byteSizeInfo = metricsManager.getByteSizeInfo();
 
     mLastByteSizeTimes[key] = elapsedRealtimeNs;
     const size_t kBytesPerConfig = metricsManager.hasRestrictedMetricsDelegate()
                                            ? StatsdStats::kBytesPerRestrictedConfigTriggerFlush
                                            : metricsManager.getTriggerGetDataBytes();
     bool requestDump = false;
-    if (totalBytes > metricsManager.getMaxMetricsBytes()) {
+    if (byteSizeInfo.totalBytes > metricsManager.getMaxMetricsBytes()) {
         // Too late. We need to start clearing data.
         metricsManager.dropData(elapsedRealtimeNs);
-        StatsdStats::getInstance().noteDataDropped(key, totalBytes);
+        StatsdStats::getInstance().noteDataDropped(key, byteSizeInfo.totalBytes,
+                                                   byteSizeInfo.maxMetricId,
+                                                   byteSizeInfo.maxMetricBytes);
         VLOG("StatsD had to toss out metrics for %s", key.ToString().c_str());
-    } else if ((totalBytes > kBytesPerConfig) ||
+    } else if ((byteSizeInfo.totalBytes > kBytesPerConfig) ||
                (mOnDiskDataConfigs.find(key) != mOnDiskDataConfigs.end())) {
         // Request to dump if:
         // 1. in memory data > threshold   OR
@@ -1480,10 +1629,39 @@ void StatsLogProcessor::WriteDataToDisk(const DumpReportReason dumpReportReason,
     WriteDataToDiskLocked(dumpReportReason, dumpLatency, elapsedRealtimeNs, wallClockNs);
 }
 
+void StatsLogProcessor::forcePullAlarmFired(const int64_t timestampNs) {
+    ATRACE_CALL();
+    std::lock_guard lock(mMetricsMutex);
+    forcePullAlarmFiredLocked(timestampNs);
+}
+
+void StatsLogProcessor::forcePullAlarmFiredLocked(const int64_t timestampNs) {
+    mPullerManager->triggerPullAlarm(timestampNs);
+}
+
 void StatsLogProcessor::informPullAlarmFired(const int64_t timestampNs) {
     ATRACE_CALL();
     std::lock_guard lock(mMetricsMutex);
-    mPullerManager->OnAlarmFired(timestampNs);
+    bool triggerPull = false;
+    int64_t nextPullTimeNs = 0;
+    {
+        std::lock_guard pullAlarmLock(mPullAlarmMutex);
+        nextPullTimeNs = mNextPullTimeNs;
+        if (mNextPullTimeNs != StatsPullerManager::NO_ALARM_UPDATE &&
+            timestampNs >= mNextPullTimeNs) {
+            if (mNextPullTimeNs != mLastTriggeredPullTimeNs) {
+                triggerPull = true;
+                mLastTriggeredPullTimeNs = mNextPullTimeNs;
+            }
+        }
+    }
+
+    if (triggerPull) {
+        forcePullAlarmFiredLocked(timestampNs);
+    } else {
+        VLOG("Skipping pull alarm firing at %lld, next pull time is %lld", (long long)timestampNs,
+             (long long)nextPullTimeNs);
+    }
 }
 
 int64_t StatsLogProcessor::getLastReportTimeNs(const ConfigKey& key) {
@@ -1584,7 +1762,7 @@ void StatsLogProcessor::updateAtomIdsInUseLocked() const {
     for (const auto& metricsManager : mMetricsManagers) {
         metricsManager.second->addAllAtomIds(allAtomIds);
     }
-    StateManager::getInstance().addAllAtomIds(allAtomIds);
+    mGlobalStateManager->addAllAtomIds(allAtomIds);
 #ifdef STATSD_DEBUG
     for (auto atomId : allAtomIds) {
         VLOG("Atom in use %d", atomId);
@@ -1641,10 +1819,31 @@ void StatsLogProcessor::processQueueOverflowStatsLocked() {
             continue;
         }
 
-        StateManager::getInstance().notifyStateTrackersAboutLostAtom(
-                atomId, DATA_CORRUPTED_EVENT_QUEUE_OVERFLOW);
+        mGlobalStateManager->notifyStateTrackersAboutLostAtom(atomId,
+                                                              DATA_CORRUPTED_EVENT_QUEUE_OVERFLOW);
     }
     mQueueOverflowAtomsStats = std::move(queueOverflowStats);
+}
+
+void StatsLogProcessor::processAsyncEvents() {
+    while (true) {
+        unique_ptr<AsyncTask> asyncTask = mAsyncTaskQueue->waitPop();
+
+        if (mIsStopRequested) {
+            // Terminate thread if stop was requested. The pushed task is a dummy.
+            break;
+        }
+        asyncTask->runTask();
+        StatsdStats::getInstance().noteAsyncTaskHandled();
+    }
+}
+
+void StatsLogProcessor::stopProcessingAsyncEvents() {
+    mIsStopRequested = true;
+    // Push this event so that processAsyncEvents will break out of the loop
+    // after the stop is requested.
+    unique_ptr<AsyncTask> asyncTask = std::make_unique<AsyncTask>([]() {}, TaskParams{});
+    mAsyncTaskQueue->push(std::move(asyncTask));
 }
 
 }  // namespace statsd

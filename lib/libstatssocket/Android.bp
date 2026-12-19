@@ -40,7 +40,6 @@ cc_defaults {
     generated_headers: ["stats_statsdsocketlog.h"],
     header_libs: [
         "libcutils_headers",
-        "liblog_headers",
         "libstatsd_shared_headers",
     ],
     cflags: [
@@ -51,11 +50,15 @@ cc_defaults {
         // for local testing & benchmarking with statsd_benchmark
         // "-DENABLE_BENCHMARK_SUPPORT",
     ],
+    shared_libs: [
+        "liblog",
+    ],
     static_libs: [
         "libbase",
         "statsd_flags_c_lib",
+        "libaconfig_storage_read_api_cc",
     ],
-    min_sdk_version: "30",
+    min_sdk_version: "31",
     target: {
         host_linux: {
             shared_libs: [
@@ -99,7 +102,7 @@ cc_library_headers {
         "com.android.resolv",
         "//apex_available:platform",
     ],
-    min_sdk_version: "29",
+    min_sdk_version: "31",
     // APIs are not ABI-stable, and this should only be used as an
     // implementation detail of LL-NDK libraries
     vendor_available: false,
@@ -210,7 +213,6 @@ cc_fuzz {
     fuzz_config: {
         cc: [
             "singhtejinder@google.com",
-            "sharaienko@google.com",
         ],
         vector: "local_no_privileges_required",
         service_privilege: "privileged",

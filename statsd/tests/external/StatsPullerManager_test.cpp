@@ -14,28 +14,77 @@
 
 #include "src/external/StatsPullerManager.h"
 
+#include <aidl/android/os/BnStatsCompanionService.h>
 #include <aidl/android/os/IPullAtomResultReceiver.h>
 #include <aidl/android/util/StatsEventParcel.h>
-#include <com_android_os_statsd_flags.h>
-#include <flag_macros.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <thread>
 
+#include "src/async/AsyncTaskQueue.h"
 #include "stats_event.h"
 #include "tests/statsd_test_util.h"
 
+using aidl::android::os::BnStatsCompanionService;
 using aidl::android::util::StatsEventParcel;
+using ::ndk::ScopedAStatus;
 using ::ndk::SharedRefBase;
 using std::make_shared;
 using std::shared_ptr;
 using std::vector;
+using ::testing::InSequence;
+using ::testing::Invoke;
+using ::testing::Sequence;
 
 namespace android {
 namespace os {
 namespace statsd {
+
+class MockStatsCompanionService : public BnStatsCompanionService {
+public:
+    MockStatsCompanionService() {
+        ON_CALL(*this, statsdReady).WillByDefault(Invoke([]() { return ScopedAStatus::ok(); }));
+        ON_CALL(*this, setAnomalyAlarm).WillByDefault(Invoke([](int64_t) {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, cancelAnomalyAlarm).WillByDefault(Invoke([]() {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, setPullingAlarm).WillByDefault(Invoke([](int64_t) {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, cancelPullingAlarm).WillByDefault(Invoke([]() {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, setAlarmForSubscriberTriggering).WillByDefault(Invoke([](int64_t) {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, cancelAlarmForSubscriberTriggering).WillByDefault(Invoke([]() {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, acquirePullWakeLock).WillByDefault(Invoke([]() {
+            return ScopedAStatus::ok();
+        }));
+        ON_CALL(*this, releasePullWakeLock).WillByDefault(Invoke([]() {
+            return ScopedAStatus::ok();
+        }));
+    }
+
+    MOCK_METHOD(ScopedAStatus, statsdReady, (), (override));
+    MOCK_METHOD(ScopedAStatus, setAnomalyAlarm, (int64_t timestampMs), (override));
+    MOCK_METHOD(ScopedAStatus, cancelAnomalyAlarm, (), (override));
+    MOCK_METHOD(ScopedAStatus, setPullingAlarm, (int64_t nextPullTimeMs), (override));
+    MOCK_METHOD(ScopedAStatus, cancelPullingAlarm, (), (override));
+    MOCK_METHOD(ScopedAStatus, setAlarmForSubscriberTriggering, (int64_t timestampMs), (override));
+    MOCK_METHOD(ScopedAStatus, cancelAlarmForSubscriberTriggering, (), (override));
+    MOCK_METHOD(ScopedAStatus, checkPermission,
+                (const std::string& permission, int32_t pid, int32_t uid, bool* _aidl_return),
+                (override));
+    MOCK_METHOD(ScopedAStatus, acquirePullWakeLock, (), (override));
+    MOCK_METHOD(ScopedAStatus, releasePullWakeLock, (), (override));
+};
 
 namespace {
 
@@ -128,13 +177,28 @@ public:
     MOCK_METHOD(void, onDataPulled,
                 (const std::vector<std::shared_ptr<LogEvent>>&, PullResult, int64_t), (override));
 
+    MOCK_METHOD(std::shared_ptr<AsyncToken>, prepareForAsyncEvent, (const PrepareAsyncParams&),
+                (override));
+
+    MOCK_METHOD(void, onPrepareForAsyncEventFailed, (const PrepareAsyncParams&), (const, override));
+
+    bool shouldRunAsync() const override {
+        return true;
+    }
+
     bool isPullNeeded() const override {
         return true;
     };
+
+    void incrementAsyncCount() override {
+    }
+    void decrementAsyncCount(int64_t timestampNs, bool snapshotted) override {
+    }
 };
 
 sp<StatsPullerManager> createPullerManagerAndRegister(int32_t pullDurationMs = 0) {
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
     shared_ptr<FakePullAtomCallback> cb1 =
             SharedRefBase::make<FakePullAtomCallback>(uid1, pullDurationMs);
     pullerManager->RegisterPullAtomCallback(uid1, pullTagId1, coolDownNs, timeoutNs, {}, cb1);
@@ -206,8 +270,8 @@ TEST(StatsPullerManagerTest, TestSameAtomIsPulledInABatch) {
     // for callback A if PullerManager does not group receivers by tagId
 
     const int64_t pullDurationNs = (int)(timeoutNs * 0.9);
-
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
     auto cb1 = SharedRefBase::make<StrictMock<MockPullAtomCallback>>(uid1, pullDurationNs);
     pullerManager->RegisterPullAtomCallback(uid1, pullTagId1, coolDownNs, timeoutNs, {}, cb1);
     auto cb2 = SharedRefBase::make<StrictMock<MockPullAtomCallback>>(uid2, pullDurationNs);
@@ -335,7 +399,8 @@ TEST(StatsPullerManagerTest, TestOnAlarmFiredMultipleUidsSelectsFirstUid) {
     sp<MockPullDataReceiver> receiver = new StrictMock<MockPullDataReceiver>();
     EXPECT_CALL(*receiver, onDataPulled(_, PullResult::PULL_RESULT_SUCCESS, _))
             .WillRepeatedly(Invoke([]() { pullReceiverCounter++; }));
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
     shared_ptr<MockPullAtomCallback> cb1 =
             SharedRefBase::make<MockPullAtomCallback>(uid1, /*=pullDurationMs=*/0);
     shared_ptr<MockPullAtomCallback> cb2 =
@@ -359,7 +424,8 @@ TEST(StatsPullerManagerTest, TestOnAlarmFiredUidsNotRegisteredInPullAtomCallback
     StatsdStats::getInstance().reset();
     sp<MockPullDataReceiver> receiver = new StrictMock<MockPullDataReceiver>();
     EXPECT_CALL(*receiver, onDataPulled(_, PullResult::PULL_RESULT_FAIL, _)).Times(1);
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
     shared_ptr<MockPullAtomCallback> cb1 =
             SharedRefBase::make<MockPullAtomCallback>(unRegisteredUid1, /*=pullDurationMs=*/0);
     EXPECT_CALL(*cb1, onPullAtomCalled(pullTagId1)).Times(0);
@@ -376,11 +442,11 @@ TEST(StatsPullerManagerTest, TestOnAlarmFiredUidsNotRegisteredInPullAtomCallback
     EXPECT_EQ(StatsdStats::getInstance().mPulledAtomStats[pullTagId1].pullFailed, 0);
 }
 
-TEST_WITH_FLAGS(StatsPullerManagerTest, TestOnAlarmFiredNoPulls,
-                REQUIRES_FLAGS_ENABLED(ACONFIG_FLAG(com::android::os::statsd::flags,
-                                                    parallel_pulls))) {
+TEST(StatsPullerManagerTest, TestOnAlarmFiredNoPulls) {
     StatsdStats::getInstance().reset();
-    sp<StatsPullerManager> pullerManager = new StatsPullerManager();
+
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
 
     pullerManager->OnAlarmFired(100);
 
@@ -403,6 +469,68 @@ TEST(StatsPullerManagerTest, TestGenericVendorPullAtomExists) {
     sp<StatsPullerManager> pullerManager = createPullerManagerAndRegister();
     EXPECT_TRUE(pullerManager->PullerForMatcherExists(350000));
     EXPECT_TRUE(pullerManager->PullerForMatcherExists(399999));
+}
+
+TEST(StatsPullerManagerTest, TestTriggerPullAlarmAcquiresAndReleasesWakelock) {
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread(false);
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
+
+    shared_ptr<MockStatsCompanionService> scs = SharedRefBase::make<MockStatsCompanionService>();
+
+    Sequence s;
+    EXPECT_CALL(*scs, acquirePullWakeLock()).InSequence(s).WillOnce(Invoke([]() {
+        return ScopedAStatus::ok();
+    }));
+    EXPECT_CALL(*scs, releasePullWakeLock()).InSequence(s).WillOnce(Invoke([]() {
+        return ScopedAStatus::ok();
+    }));
+
+    pullerManager->SetStatsCompanionService(scs);
+    pullerManager->triggerPullAlarm(100);
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
+}
+
+TEST(StatsPullerManagerTest, TestTriggerPullAlarmNullStatsCompanionService) {
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    std::atomic_bool stopThread(false);
+    std::thread queueThread = startAsyncQueueThread(*asyncTaskQueue, stopThread);
+
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
+
+    pullerManager->SetStatsCompanionService(nullptr);
+    pullerManager->triggerPullAlarm(100);
+    waitAndStopAsyncQueueThread(*asyncTaskQueue, stopThread, queueThread);
+}
+
+TEST(StatsPullerManagerTest, TestClearPullerCacheIfNecessaryAsync) {
+    sp<AsyncTaskQueue> asyncTaskQueue = sp<AsyncTaskQueue>::make();
+    sp<StatsPullerManager> pullerManager = sp<StatsPullerManager>::make(asyncTaskQueue);
+    auto cb1 = SharedRefBase::make<StrictMock<MockPullAtomCallback>>(uid1, /*pullDurationNs=*/0);
+    pullerManager->RegisterPullAtomCallback(uid1, pullTagId1, coolDownNs, timeoutNs, {}, cb1);
+
+    sp<FakeAllowAllAtomsUidProvider> uidProvider = new FakeAllowAllAtomsUidProvider();
+    pullerManager->RegisterPullUidProvider(configKey, uidProvider);
+
+    vector<shared_ptr<LogEvent>> data;
+    EXPECT_CALL(*cb1, onPullAtomCalled(pullTagId1)).Times(1);
+    EXPECT_TRUE(pullerManager->Pull(pullTagId1, configKey, /*timestamp=*/1000, &data));
+
+    // Clear cache asynchronously with a timestamp beyond coolDownNs
+    pullerManager->clearPullerCacheIfNecessaryAsync(getElapsedRealtimeNs() + coolDownNs + 1);
+
+    // Retrieve task from queue and execute it
+    std::unique_ptr<AsyncTask> task = asyncTaskQueue->waitPop();
+    ASSERT_NE(task, nullptr);
+    task->runTask();
+
+    // Pull again at a different timestamp: should trigger onPullAtomCalled again
+    // since cache was cleared.
+    EXPECT_CALL(*cb1, onPullAtomCalled(pullTagId1)).Times(1);
+    data.clear();
+    EXPECT_TRUE(pullerManager->Pull(pullTagId1, configKey, /*timestamp=*/2000, &data));
 }
 
 }  // namespace statsd

@@ -19,11 +19,15 @@
 
 #include "GaugeMetricProducer.h"
 
+#include <com_android_os_statsd_flags.h>
+
 #include <optional>
 
 #include "guardrail/StatsdStats.h"
 #include "metrics/parsing_utils/metrics_manager_util.h"
 #include "stats_log_util.h"
+
+namespace flags = com::android::os::statsd::flags;
 
 namespace android {
 namespace os {
@@ -100,22 +104,20 @@ GaugeMetricProducer::GaugeMetricProducer(
         const sp<EventMatcherWizard>& matcherWizard, const int pullTagId, const int triggerAtomId,
         const int atomId, const int64_t timeBaseNs, const int64_t startTimeNs,
         const sp<StatsPullerManager>& pullerManager,
-        const wp<ConfigMetadataProvider> configMetadataProvider,
+        const wp<ConfigMetadataProvider> configMetadataProvider, const StateInfoMap& stateInfoMap,
         const unordered_map<int, shared_ptr<Activation>>& eventActivationMap,
         const unordered_map<int, vector<shared_ptr<Activation>>>& eventDeactivationMap,
-        const vector<int>& slicedStateAtoms,
-        const unordered_map<int, unordered_map<int, int64_t>>& stateGroupMap,
         const size_t dimensionSoftLimit, const size_t dimensionHardLimit)
     : MetricProducer(metric.id(), key, timeBaseNs, conditionIndex, initialConditionCache, wizard,
-                     protoHash, eventActivationMap, eventDeactivationMap, slicedStateAtoms,
-                     stateGroupMap, getAppUpgradeBucketSplit(metric), configMetadataProvider),
+                     protoHash, eventActivationMap, eventDeactivationMap,
+                     getAppUpgradeBucketSplit(metric), configMetadataProvider, stateInfoMap,
+                     /*isPulled=*/pullTagId != -1),
       mWhatMatcherIndex(whatMatcherIndex),
       mEventMatcherWizard(matcherWizard),
       mPullerManager(pullerManager),
       mPullTagId(pullTagId),
       mTriggerAtomId(triggerAtomId),
       mAtomId(atomId),
-      mIsPulled(pullTagId != -1),
       mMinBucketSizeNs(metric.min_bucket_size_nanos()),
       mFieldMatchers(translateFieldsFilter(metric.gauge_fields_filter())),
       mOmitFields(metric.gauge_fields_filter().has_omit_fields()),
@@ -137,7 +139,6 @@ GaugeMetricProducer::GaugeMetricProducer(
         bucketSizeMills = TimeUnitToBucketSizeInMillis(ONE_HOUR);
     }
     mBucketSizeNs = bucketSizeMills * 1000000;
-
     if (metric.has_dimensions_in_what()) {
         translateFieldMatcher(metric.dimensions_in_what(), &mDimensionsInWhat);
         mContainANYPositionInDimensionsInWhat = HasPositionANY(metric.dimensions_in_what());
@@ -152,14 +153,6 @@ GaugeMetricProducer::GaugeMetricProducer(
             mMetric2ConditionLinks.push_back(mc);
         }
         mConditionSliced = true;
-    }
-
-    for (const auto& stateLink : metric.state_link()) {
-        Metric2State ms;
-        ms.stateAtomId = stateLink.state_atom_id();
-        translateFieldMatcher(stateLink.fields_in_what(), &ms.metricFields);
-        translateFieldMatcher(stateLink.fields_in_state(), &ms.stateFields);
-        mMetric2StateLinks.push_back(ms);
     }
 
     mShouldUseNestedDimensions = ShouldUseNestedDimensions(metric.dimensions_in_what());
@@ -229,7 +222,8 @@ void GaugeMetricProducer::onConfigUpdatedLocked(
 
     // If this is a config update, we must have just forced a partial bucket. Pull if needed to get
     // data for the new bucket.
-    if (mCondition == ConditionState::kTrue && mIsActive && mIsPulled && isRandomNSamples()) {
+    if (mCondition == ConditionState::kTrue && mInternalActivationState.isActive && mIsPulled &&
+        isRandomNSamples()) {
         pullAndMatchEventsLocked(mCurrentBucketStartTimeNs);
     }
 }
@@ -240,6 +234,59 @@ void GaugeMetricProducer::onStateChanged(const int64_t eventTimeNs, const int32_
     VLOG("GaugeMetric %lld onStateChanged time %lld, State%d, key %s, %d -> %d",
          (long long)mMetricId, (long long)eventTimeNs, atomId, primaryKey.toString().c_str(),
          oldState.mValue.get<int32_t>(), newState.mValue.get<int32_t>());
+}
+
+std::shared_ptr<AsyncToken> GaugeMetricProducer::prepareForAsyncEvent(
+        const PrepareAsyncParams& params) {
+    std::lock_guard lock(mMutex);
+    if (!flags::async_pulls()) {
+        return nullptr;
+    }
+    bool activeStateChanged = updateExternalStateLocked(params);
+    bool shouldSaveMetricState = std::visit(
+            overloaded{
+                    [&](const ConditionChangedParams& conditionParams) {
+                        return shouldPullOnConditionChangedLocked(conditionParams.isConditionMet);
+                    },
+                    [&](const PullAlarmFiredParams& alarmParams) {
+                        return mInternalActivationState.isActive &&
+                               (mCondition == ConditionState::kTrue);
+                    },
+                    [&](const OnStateChangedParams& stateParams) { return false; },
+                    [&](const OnLogEventParams& logEventParams) {
+                        return logEventParams.atomId == mTriggerAtomId;
+                    },
+                    [&](const SlicedConditionChangedParams& slicedConditionParams) {
+                        return shouldPullOnSlicedConditionChangedLocked(
+                                slicedConditionParams.overallCondition);
+                    },
+                    [&](const PrepareFirstBucketParams& firstBucketParams) {
+                        return shouldPullOnFirstBucketLocked();
+                    },
+                    [&](const SplitBucketParams& splitBucketParams) {
+                        return mSplitBucketForAppUpgrade ? mSplitBucketForAppUpgrade.value()
+                                                         : false;
+                    },
+                    [&](const LoadActiveMetricParams& params) { return false; },
+                    [&](const ActivateParams& params) { return activeStateChanged && mIsPulled; },
+                    [&](const CancelEventActivationParams& params) { return false; },
+                    [&](const FlushIfExpireParams& params) { return false; }},
+            params.params);
+
+    if (mAsyncCount > 0) {
+        shouldSaveMetricState = true;
+    }
+
+    if (shouldSaveMetricState) {
+        if (mConditionSliced) {
+            mWizard->createTimestampedCondition(mConditionTrackerIndex, params.elapsedTimestampNs);
+        }
+        for (const auto& [_, stateInfo] : mStateInfoMap) {
+            stateInfo.tracker->createTimestampedState(params.elapsedTimestampNs);
+        }
+    }
+    return std::make_shared<AsyncToken>(sp<AsyncReceiver>::fromExisting(this),
+                                        params.elapsedTimestampNs, shouldSaveMetricState);
 }
 
 void GaugeMetricProducer::dumpStatesLocked(int out, bool verbose) const {
@@ -267,7 +314,7 @@ void GaugeMetricProducer::clearPastBucketsLocked(const int64_t dumpTimeNs) {
     mTotalDataSize = 0;
 }
 
-void GaugeMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs,
+void GaugeMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
                                              const bool include_current_partial_bucket,
                                              const bool erase_data, const DumpLatency dumpLatency,
                                              std::set<string>* str_set, std::set<int32_t>& usedUids,
@@ -280,7 +327,7 @@ void GaugeMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs,
     }
 
     protoOutput->write(FIELD_TYPE_INT64 | FIELD_ID_ID, (long long)mMetricId);
-    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, isActiveLocked());
+    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, mInternalActivationState.isActive);
 
     // Data corrupted reason
     writeDataCorruptedReasons(*protoOutput, FIELD_ID_DATA_CORRUPTED_REASON,
@@ -418,8 +465,25 @@ void GaugeMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs,
 }
 
 void GaugeMetricProducer::prepareFirstBucketLocked() {
-    if (mCondition == ConditionState::kTrue && mIsActive && mIsPulled && isRandomNSamples()) {
+    if (shouldPullOnFirstBucketLocked()) {
         pullAndMatchEventsLocked(mCurrentBucketStartTimeNs);
+    }
+}
+
+bool GaugeMetricProducer::shouldPullOnFirstBucketLocked() const {
+    return mCondition == ConditionState::kTrue && mInternalActivationState.isActive && mIsPulled &&
+           isRandomNSamples();
+}
+
+void GaugeMetricProducer::onDecrementAsyncCountLocked(const int64_t timestampNs, bool snapshotted) {
+    if (!snapshotted) {
+        return;
+    }
+    if (mConditionSliced) {
+        mWizard->releaseTimestampedCondition(mConditionTrackerIndex, timestampNs);
+    }
+    for (const auto& [_, stateInfo] : mStateInfoMap) {
+        stateInfo.tracker->releaseTimestampedState(timestampNs);
     }
 }
 
@@ -462,7 +526,11 @@ void GaugeMetricProducer::pullAndMatchEventsLocked(const int64_t timestampNs) {
         if (matchResult == MatchingState::kMatched) {
             LogEvent localCopy = transformedEvent == nullptr ? *data : *transformedEvent;
             localCopy.setElapsedTimestampNs(timestampNs);
-            onMatchedLogEventLocked(mWhatMatcherIndex, localCopy);
+            if (flags::async_pulls()) {
+                onMatchedLogEventLocked(mWhatMatcherIndex, localCopy, timestampNs);
+            } else {
+                onMatchedLogEventLocked(mWhatMatcherIndex, localCopy, -1);
+            }
         }
     }
 }
@@ -484,33 +552,43 @@ void GaugeMetricProducer::onConditionChangedLocked(const bool conditionMet,
                                                    const int64_t eventTimeNs) {
     VLOG("GaugeMetric %lld onConditionChanged", (long long)mMetricId);
 
-    mCondition = conditionMet ? ConditionState::kTrue : ConditionState::kFalse;
-    if (!mIsActive) {
+    mCondition = toConditionState(conditionMet);
+    if (!mInternalActivationState.isActive) {
         return;
     }
 
     flushIfNeededLocked(eventTimeNs);
-    if (conditionMet && mIsPulled &&
-        (isRandomNSamples() || mSamplingType == GaugeMetric::CONDITION_CHANGE_TO_TRUE)) {
+    if (shouldPullOnConditionChangedLocked(conditionMet)) {
         pullAndMatchEventsLocked(eventTimeNs);
     }  // else: Push mode. No need to proactively pull the gauge data.
+}
+
+bool GaugeMetricProducer::shouldPullOnConditionChangedLocked(const bool conditionMet) const {
+    return mInternalActivationState.isActive && conditionMet && mIsPulled &&
+           (isRandomNSamples() || mSamplingType == GaugeMetric::CONDITION_CHANGE_TO_TRUE);
 }
 
 void GaugeMetricProducer::onSlicedConditionMayChangeLocked(bool overallCondition,
                                                            const int64_t eventTimeNs) {
     VLOG("GaugeMetric %lld onSlicedConditionMayChange overall condition %d", (long long)mMetricId,
          overallCondition);
-    mCondition = overallCondition ? ConditionState::kTrue : ConditionState::kFalse;
-    if (!mIsActive) {
+    mCondition = toConditionState(overallCondition);
+    if (!mInternalActivationState.isActive) {
         return;
     }
 
     flushIfNeededLocked(eventTimeNs);
     // If the condition is sliced, mCondition is true if any of the dimensions is true. And we will
     // pull for every dimension.
-    if (overallCondition && mIsPulled && mTriggerAtomId == -1) {
+    if (shouldPullOnSlicedConditionChangedLocked(overallCondition)) {
         pullAndMatchEventsLocked(eventTimeNs);
     }  // else: Push mode. No need to proactively pull the gauge data.
+}
+
+bool GaugeMetricProducer::shouldPullOnSlicedConditionChangedLocked(
+        const bool overallCondition) const {
+    return mInternalActivationState.isActive && overallCondition && mIsPulled &&
+           mTriggerAtomId == -1;
 }
 
 vector<FieldValue> GaugeMetricProducer::getGaugeFields(const LogEvent& event) {
@@ -550,8 +628,15 @@ void GaugeMetricProducer::onDataPulled(const std::vector<std::shared_ptr<LogEven
         const auto [matchResult, transformedEvent] =
                 mEventMatcherWizard->matchLogEvent(*data, mWhatMatcherIndex);
         if (matchResult == MatchingState::kMatched) {
-            onMatchedLogEventLocked(mWhatMatcherIndex,
-                                    transformedEvent == nullptr ? *data : *transformedEvent);
+            if (flags::async_pulls()) {
+                onMatchedLogEventLocked(mWhatMatcherIndex,
+                                        transformedEvent == nullptr ? *data : *transformedEvent,
+                                        originalPullTimeNs);
+            } else {
+                onMatchedLogEventLocked(mWhatMatcherIndex,
+                                        transformedEvent == nullptr ? *data : *transformedEvent,
+                                        -1);
+            }
         }
     }
 }
@@ -727,7 +812,7 @@ void GaugeMetricProducer::flushCurrentBucketLocked(const int64_t eventTimeNs,
             VLOG("Gauge gauge metric %lld, dump key value: %s", (long long)mMetricId,
                  slice.first.toString().c_str());
         }
-    } else if (mIsActive) {
+    } else if (mInternalActivationState.isActive) {
         mCurrentSkippedBucket.bucketStartTimeNs = mCurrentBucketStartTimeNs;
         mCurrentSkippedBucket.bucketEndTimeNs = bucketEndTime;
         if (!maxDropEventsReached()) {
@@ -751,7 +836,6 @@ void GaugeMetricProducer::flushCurrentBucketLocked(const int64_t eventTimeNs,
         }
     }
 
-    StatsdStats::getInstance().noteBucketCount(mMetricId);
     mCurrentSlicedBucket = std::make_shared<DimToGaugeAtomsMap>();
     mCurrentBucketStartTimeNs = nextBucketStartTimeNs;
     mCurrentSkippedBucket.reset();

@@ -15,34 +15,16 @@
  */
 #include "encoder.h"
 
+#include <android/util/ProtoOutputStream.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "kll-quantiles.pb.h"
 #include "varint.h"
 
-namespace dist_proc {
-namespace aggregation {
-namespace encoding {
-
-inline Encoder::Encoder(void* b, size_t maxn)
-    : buf_(reinterpret_cast<unsigned char*>(b)),
-      limit_(reinterpret_cast<unsigned char*>(b) + maxn),
-      orig_(reinterpret_cast<unsigned char*>(b)) {
-}
-
-inline size_t Encoder::length() const {
-    assert(buf_ >= orig_);
-    assert(buf_ <= limit_);
-    if (buf_ <= limit_) {
-        // suppress unused private field warning
-    }
-    return buf_ - orig_;
-}
-
-inline void Encoder::put_varint64(uint64_t v) {
-    buf_ = reinterpret_cast<unsigned char*>(Varint::Encode64(reinterpret_cast<char*>(buf_), v));
-}
+namespace dist_proc::aggregation::encoding {
 
 void Encoder::AppendToString(const int64_t src, std::string* dst) {
     char buf[kMaxLength];
@@ -62,6 +44,47 @@ void Encoder::SerializeToPackedStringAll(std::vector<int64_t>::const_iterator be
     }
 }
 
-}  // namespace encoding
-}  // namespace aggregation
-}  // namespace dist_proc
+void Encoder::SerializeToProtoPackedStringAll(std::vector<int64_t>::const_iterator begin,
+                                              std::vector<int64_t>::const_iterator end,
+                                              uint64_t fieldId,
+                                              android::util::ProtoOutputStream* proto) {
+    size_t total_size = 0;
+    for (auto it = begin; it != end; ++it) {
+        total_size += Varint::Length64(static_cast<uint64_t>(*it));
+    }
+
+    proto->writeLengthDelimitedHeader(static_cast<uint32_t>(fieldId), total_size);
+    for (auto it = begin; it != end; ++it) {
+        proto->writeRawVarint(static_cast<uint64_t>(*it));
+    }
+}
+void Encoder::SerializeToDiffEncodedPackedStringAll(std::vector<int64_t>::const_iterator begin,
+                                                    std::vector<int64_t>::const_iterator end,
+                                                    std::string* dst) {
+    dst->clear();
+    int64_t last_value = 0;
+    for (; begin != end; ++begin) {
+        Encoder::AppendToString(*begin - last_value, dst);
+        last_value = *begin;
+    }
+}
+
+void Encoder::SerializeToProtoDiffEncodedPackedStringAll(std::vector<int64_t>::const_iterator begin,
+                                                         std::vector<int64_t>::const_iterator end,
+                                                         uint64_t fieldId,
+                                                         android::util::ProtoOutputStream* proto) {
+    size_t total_size = 0;
+    int64_t last_value = 0;
+    for (auto it = begin; it != end; ++it) {
+        total_size += Varint::Length64(static_cast<uint64_t>(*it - last_value));
+        last_value = *it;
+    }
+
+    proto->writeLengthDelimitedHeader(static_cast<uint32_t>(fieldId), total_size);
+    last_value = 0;
+    for (auto it = begin; it != end; ++it) {
+        proto->writeRawVarint(static_cast<uint64_t>(*it - last_value));
+        last_value = *it;
+    }
+}
+}  // namespace dist_proc::aggregation::encoding

@@ -51,6 +51,7 @@ import com.android.os.providers.mediaprovider.MediaProviderAtoms;
 import com.android.os.settings.SettingsExtensionAtoms;
 import com.android.os.statsd.ShellDataProto;
 import com.android.os.sysui.SysuiAtoms;
+import com.android.os.sysui.SysuiExtensionAtoms;
 import com.android.os.telecom.TelecomExtensionAtom;
 import com.android.os.telephony.SatelliteExtensionAtoms;
 import com.android.os.telephony.TelephonyExtensionAtoms;
@@ -73,6 +74,7 @@ import com.android.os.photopicker.PhotopickerExtensionAtoms;
 import com.android.uprobestats.UprobestatsExtensionAtoms;
 import com.android.os.display.DisplayExtensionAtoms;
 import com.android.os.wear.powermanager.PowermanagerExtensionAtoms;
+import com.android.os.wear.keyguard.WearKeyguardExtensionAtoms;
 
 import com.google.protobuf.ExtensionRegistry;
 
@@ -160,5 +162,7 @@ public class ExtensionAtomsRegistry {
         ZramExtensionAtoms.registerAllExtensions(extensionRegistry);
         DisplayExtensionAtoms.registerAllExtensions(extensionRegistry);
         PowermanagerExtensionAtoms.registerAllExtensions(extensionRegistry);
+        WearKeyguardExtensionAtoms.registerAllExtensions(extensionRegistry);
+        SysuiExtensionAtoms.registerAllExtensions(extensionRegistry);
     }
 }

@@ -64,19 +64,17 @@ const int FIELD_ID_AGGREGATED_STATE = 3;
 // for AggregatedStateInfo
 const int FIELD_ID_SLICE_BY_STATE = 1;
 const int FIELD_ID_STATE_TIMESTAMPS = 2;
-
 EventMetricProducer::EventMetricProducer(
-        const ConfigKey& key, const EventMetric& metric, const int conditionIndex,
+        const ConfigKey& key, const EventMetric& metric, int conditionIndex,
         const vector<ConditionState>& initialConditionCache, const sp<ConditionWizard>& wizard,
-        const uint64_t protoHash, const int64_t startTimeNs,
-        const wp<ConfigMetadataProvider> configMetadataProvider,
+        const uint64_t protoHash, int64_t startTimeNs,
+        const wp<ConfigMetadataProvider> configMetadataProvider, const StateInfoMap& stateInfoMap,
         const unordered_map<int, shared_ptr<Activation>>& eventActivationMap,
-        const unordered_map<int, vector<shared_ptr<Activation>>>& eventDeactivationMap,
-        const vector<int>& slicedStateAtoms,
-        const unordered_map<int, unordered_map<int, int64_t>>& stateGroupMap)
+        const unordered_map<int, vector<shared_ptr<Activation>>>& eventDeactivationMap)
     : MetricProducer(metric.id(), key, startTimeNs, conditionIndex, initialConditionCache, wizard,
-                     protoHash, eventActivationMap, eventDeactivationMap, slicedStateAtoms,
-                     stateGroupMap, /*splitBucketForAppUpgrade=*/nullopt, configMetadataProvider),
+                     protoHash, eventActivationMap, eventDeactivationMap,
+                     /*splitBucketForAppUpgrade=*/std::nullopt, configMetadataProvider,
+                     stateInfoMap, /*isPulled=*/false),
       mSamplingPercentage(metric.sampling_percentage()),
       mFieldMatchers(translateFieldsFilter(metric.fields_filter())),
       mOmitFields(metric.fields_filter().has_omit_fields()) {
@@ -89,14 +87,6 @@ EventMetricProducer::EventMetricProducer(
             mMetric2ConditionLinks.push_back(mc);
         }
         mConditionSliced = true;
-    }
-
-    for (const auto& stateLink : metric.state_link()) {
-        Metric2State ms;
-        ms.stateAtomId = stateLink.state_atom_id();
-        translateFieldMatcher(stateLink.fields_in_what(), &ms.metricFields);
-        translateFieldMatcher(stateLink.fields_in_state(), &ms.stateFields);
-        mMetric2StateLinks.push_back(ms);
     }
 
     VLOG("metric %lld created. bucket size %lld start_time: %lld", (long long)mMetricId,
@@ -176,13 +166,13 @@ void EventMetricProducer::clearPastBucketsLocked(const int64_t dumpTimeNs) {
     mTotalDataSize = 0;
 }
 
-void EventMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs,
+void EventMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs, const int64_t wallClockNs,
                                              const bool include_current_partial_bucket,
                                              const bool erase_data, const DumpLatency dumpLatency,
                                              std::set<string>* str_set, std::set<int32_t>& usedUids,
                                              ProtoOutputStream* protoOutput) {
     protoOutput->write(FIELD_TYPE_INT64 | FIELD_ID_ID, (long long)mMetricId);
-    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, isActiveLocked());
+    protoOutput->write(FIELD_TYPE_BOOL | FIELD_ID_IS_ACTIVE, mInternalActivationState.isActive);
     // Data corrupted reason
     writeDataCorruptedReasons(*protoOutput, FIELD_ID_DATA_CORRUPTED_REASON,
                               mDataCorruptedDueToQueueOverflow != DataCorruptionSeverity::kNone,
@@ -259,7 +249,7 @@ void EventMetricProducer::onDumpReportLocked(const int64_t dumpTimeNs,
 void EventMetricProducer::onConditionChangedLocked(const bool conditionMet,
                                                    const int64_t eventTime) {
     VLOG("Metric %lld onConditionChanged", (long long)mMetricId);
-    mCondition = conditionMet ? ConditionState::kTrue : ConditionState::kFalse;
+    mCondition = toConditionState(conditionMet);
 }
 
 void EventMetricProducer::onStateChanged(const int64_t eventTimeNs, const int32_t atomId,
